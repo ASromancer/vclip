@@ -9,6 +9,7 @@ use eframe::egui::{
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Geometry (logical px) from the Copyous settings + local CSS override.
 const ITEM_W: f32 = 330.0;
@@ -37,14 +38,129 @@ const BODY: f32 = 13.2;
 const TITLE: f32 = 11.7;
 const TIME: f32 = 11.0;
 
+/// The toggle socket. `vclip show` binds `vclip-ui.sock`; a second `vclip show` finds it taken
+/// and asks the owner to close. `OPEN`: this process is the picker that still owns the path.
+static OPEN: AtomicBool = AtomicBool::new(false);
+/// The picker's egui context, once its window exists.
+static CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+/// (device, inode) of the socket file this process bound, so it never unlinks a newer one.
+static SOCK_ID: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+
+fn sock_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Unlink `path` only if it is still the socket this process bound.
+fn release(path: &std::path::Path) {
+    if SOCK_ID.get().is_some_and(|id| sock_id(path) == Some(*id)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Close the picker; returns whether it was still open. The socket goes away at once, not
+/// when the process exits: GL teardown takes a moment, and a Super+V in that window must open
+/// a new picker instead of "closing" this one again.
+fn close() -> bool {
+    let was_open = OPEN.swap(false, Ordering::SeqCst);
+    if was_open {
+        release(&crate::socket_path("vclip-ui.sock"));
+    }
+    if let Some(ctx) = CTX.get() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+    was_open
+}
+
+/// Ask the picker that owns `sock` to close: `Some(true)` it was open and is closing now,
+/// `Some(false)` it was already closing, `None` nobody answered (left over from a crash).
+fn ask_close(sock: &std::path::Path) -> Option<bool> {
+    use std::io::{BufRead, BufReader};
+    let mut s = UnixStream::connect(sock).ok()?;
+    // A live picker answers from its listener thread within milliseconds, even while starting.
+    s.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .ok()?;
+    s.write_all(b"close\n").ok()?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    match line.trim() {
+        "closed" => Some(true),
+        "closing" => Some(false),
+        _ => None,
+    }
+}
+
+/// Bind `sock`, or `None` when it belongs to an open picker, which has now been asked to close
+/// ("Super+V again"). If that picker is already closing, wait for it to let go of the path.
+/// Binding first means only one of two near-simultaneous runs can own the path.
+fn acquire(sock: &std::path::Path) -> std::io::Result<Option<UnixListener>> {
+    for _ in 0..100 {
+        match UnixListener::bind(sock) {
+            Ok(l) => return Ok(Some(l)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => match ask_close(sock) {
+                Some(true) => return Ok(None),
+                Some(false) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                None => {
+                    let _ = std::fs::remove_file(sock);
+                }
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "the previous picker did not let go of its socket",
+    ))
+}
+
+#[test]
+fn acquire_toggles_and_waits() {
+    let dir = std::env::temp_dir().join(format!("vclip-sock-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sock = dir.join("ui.sock");
+    // Free path: bound.
+    assert!(acquire(&sock).unwrap().is_some());
+    // Stale path (bound, then the owner went away): replaced.
+    assert!(acquire(&sock).unwrap().is_some());
+    // An open picker answers "closed": this run only closes it.
+    let l = acquire(&sock).unwrap().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.write_all(b"closed\n").unwrap();
+    });
+    assert!(acquire(&sock).unwrap().is_none());
+    t.join().unwrap();
+    // A closing picker answers "closing" and then unlinks: this run waits and binds.
+    let _ = std::fs::remove_file(&sock);
+    let l = acquire(&sock).unwrap().unwrap();
+    let path = sock.clone();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.write_all(b"closing\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+    });
+    assert!(acquire(&sock).unwrap().is_some());
+    t.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 pub fn toggle() -> Result<(), Box<dyn std::error::Error>> {
     let sock = crate::socket_path("vclip-ui.sock");
-    if let Ok(mut s) = UnixStream::connect(&sock) {
-        let _ = s.write_all(b"close\n");
+    let Some(listener) = acquire(&sock)? else {
         return Ok(());
+    };
+    if let Some(id) = sock_id(&sock) {
+        let _ = SOCK_ID.set(id);
     }
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)?;
+    OPEN.store(true, Ordering::SeqCst);
+    // Listen at once, not after GL init: a live picker must always answer quickly, or the next
+    // run would take it for a stale path and open a second picker.
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let was_open = close();
+            let _ = s.write_all(if was_open { b"closed\n" } else { b"closing\n" });
+        }
+    });
 
     // The picker runs as an X11 client (Xwayland): on Wayland a client can neither place its
     // window (Mutter centres it) nor keep it out of the taskbar/dock.
@@ -76,25 +192,24 @@ pub fn toggle() -> Result<(), Box<dyn std::error::Error>> {
         "vclip",
         options,
         Box::new(move |cc| {
+            let _ = CTX.set(cc.egui_ctx.clone());
+            // Closed while the window was being created (`close` had no context to tell).
+            if !OPEN.load(Ordering::SeqCst) {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             // eframe maps the window after the first frame, so this still counts as initial state.
             if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(cc) {
-                x11::skip_taskbar(h.as_raw());
+                x11::init(h.as_raw());
             }
-            let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
-                // Any connection = "Super+V pressed again" → close (Copyous 'toggle' behaviour).
-                if listener.incoming().next().is_some() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ctx.request_repaint();
-                }
-            });
             setup_style(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             load_icons(&cc.egui_ctx);
             Ok(Box::new(Picker::new()))
         }),
     );
-    let _ = std::fs::remove_file(&sock);
+    if OPEN.swap(false, Ordering::SeqCst) {
+        release(&sock);
+    }
     res.map_err(|e| e.to_string().into())
 }
 
@@ -187,7 +302,7 @@ impl Picker {
             .collect()
     }
 
-    fn act(&mut self, ctx: &egui::Context, act: Action) {
+    fn act(&mut self, act: Action) {
         match act {
             Action::Paste(id) => {
                 let cmd = if self.settings.auto_paste {
@@ -196,7 +311,7 @@ impl Picker {
                     "copy"
                 };
                 send(&format!("{cmd} {id}"));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                close();
             }
             Action::Pin(id) => {
                 send(&format!("pin {id}"));
@@ -232,6 +347,14 @@ fn send(cmd: &str) {
 }
 
 impl eframe::App for Picker {
+    /// Runs every pass, also while the window is hidden: a close from the window manager
+    /// (Alt+F4) must give up the socket at once too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            close();
+        }
+    }
+
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -241,18 +364,26 @@ impl eframe::App for Picker {
         screenshot_for_docs(&ctx);
 
         // Close on Escape or when focus moves elsewhere (Copyous hides on focus loss).
-        let focused = ctx.input(|i| i.focused);
+        let (focused, t) = ctx.input(|i| (i.focused, i.time));
         if focused {
             self.had_focus = true;
+        } else if t < 1.0 {
+            // First second: claim focus instead of treating its absence as "clicked elsewhere".
+            // GNOME's shortcut launcher passes no activation token, so Mutter's focus-stealing
+            // prevention sometimes maps the picker without focus, and a previous picker that
+            // unmaps just after this one appeared hands focus back to the app below. Ask for
+            // it like a dock does.
+            x11::activate();
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else if self.had_focus && self.settings.close_on_focus_loss {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            close();
         }
         // Esc leaves the settings page first, then closes.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.show_settings {
                 self.show_settings = false;
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                close();
             }
         }
 
@@ -429,7 +560,7 @@ impl eframe::App for Picker {
         }
 
         if let Some(a) = action {
-            self.act(&ctx, a);
+            self.act(a);
         }
     }
 }
@@ -596,7 +727,10 @@ mod x11 {
     use eframe::egui::{Pos2, Rect, Vec2};
     use raw_window_handle::RawWindowHandle;
     use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode,
+    };
+    use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as _;
 
     /// `_NET_WORKAREA` (screen minus top bar and panels) in logical px, using the Xft.dpi scale
@@ -652,17 +786,23 @@ mod x11 {
         Some((area, s))
     }
 
-    /// Set `_NET_WM_STATE_SKIP_TASKBAR`/`SKIP_PAGER` before the window is mapped, so docks,
-    /// taskbars and Alt+Tab leave the picker out (Mutter lists utility windows otherwise).
-    pub fn skip_taskbar(handle: RawWindowHandle) {
+    /// The picker window, with an X connection and the `_NET_ACTIVE_WINDOW` atom for `activate`.
+    static WINDOW: std::sync::OnceLock<(u32, RustConnection, u32, u32)> =
+        std::sync::OnceLock::new();
+
+    /// Remember the picker's X11 window and set `_NET_WM_STATE_SKIP_TASKBAR`/`SKIP_PAGER` before
+    /// it is mapped, so docks, taskbars and Alt+Tab leave it out (Mutter lists utility windows
+    /// otherwise).
+    pub fn init(handle: RawWindowHandle) {
         let window = match handle {
             RawWindowHandle::Xlib(h) => h.window as u32,
             RawWindowHandle::Xcb(h) => h.window.get(),
             _ => return,
         };
-        let Ok((conn, _)) = x11rb::connect(None) else {
+        let Ok((conn, screen)) = x11rb::connect(None) else {
             return;
         };
+        let root = conn.setup().roots[screen].root;
         let atom = |name: &str| {
             conn.intern_atom(false, name.as_bytes())
                 .ok()?
@@ -670,10 +810,11 @@ mod x11 {
                 .ok()
                 .map(|r| r.atom)
         };
-        let (Some(state), Some(task), Some(pager)) = (
+        let (Some(state), Some(task), Some(pager), Some(active)) = (
             atom("_NET_WM_STATE"),
             atom("_NET_WM_STATE_SKIP_TASKBAR"),
             atom("_NET_WM_STATE_SKIP_PAGER"),
+            atom("_NET_ACTIVE_WINDOW"),
         ) else {
             return;
         };
@@ -684,6 +825,19 @@ mod x11 {
             AtomEnum::ATOM,
             &[task, pager],
         );
+        let _ = conn.flush();
+        let _ = WINDOW.set((window, conn, active, root));
+    }
+
+    /// `_NET_ACTIVE_WINDOW` with source indication 2 (pager), the request docks and taskbars
+    /// send: Mutter honours it without the focus-stealing check that applies to apps.
+    pub fn activate() {
+        let Some((window, conn, active, root)) = WINDOW.get() else {
+            return;
+        };
+        let event = ClientMessageEvent::new(32, *window, *active, [2, 0, 0, 0, 0]);
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let _ = conn.send_event(false, *root, mask, event);
         let _ = conn.flush();
     }
 }
