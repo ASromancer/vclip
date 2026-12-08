@@ -44,4 +44,4 @@ gsettings set "$schema" name 'vclip clipboard'
 gsettings set "$schema" command "$HOME/.cargo/bin/vclip show"
 gsettings set "$schema" binding '<Super>v'
 
-echo "vclip installed. Press Super+V. The first paste asks once for 'remote interaction' (auto-paste)."
+echo "vclip installed. Press Super+V."

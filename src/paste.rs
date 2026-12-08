@@ -1,51 +1,119 @@
-//! Auto-paste: press Shift+Insert in the focused app through the RemoteDesktop portal.
+//! Auto-paste: press the paste key (Shift+Insert by default) in the focused app.
 //!
-//! Wayland apps cannot inject keys into other windows; the portal is the sanctioned way.
-//! GNOME asks once ("Allow remote interaction"); the restore token saved here skips the
-//! dialog afterwards. Shift+Insert pastes CLIPBOARD in GTK/Qt/browsers and PRIMARY in
-//! terminals; the daemon sets both, so one key combo works everywhere (Copyous does the same).
+//! Wayland apps cannot inject keys into other windows. vclip creates a virtual keyboard with
+//! the kernel's uinput (needs write access to /dev/uinput, e.g. membership of the `input`
+//! group); GNOME treats it like a plugged-in keyboard. Mutter's RemoteDesktop API would also
+//! work, but GNOME then shows its screen-sharing indicator for at least 5 s on every paste.
+//! Shift+Insert pastes CLIPBOARD in GTK/Qt/browsers and PRIMARY in terminals; the daemon
+//! sets both, so one key combo works everywhere.
 
-use ashpd::desktop::PersistMode;
-use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
+use crate::store::PasteKey;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::sync::Mutex;
+use std::time::Duration;
 
-const SHIFT_L: i32 = 0xffe1;
-const INSERT: i32 = 0xff63;
+// linux/input-event-codes.h (evdev codes: physical keys, read through the active layout).
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_V: u16 = 47;
+const KEY_INSERT: u16 = 110;
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
 
-fn token_path() -> std::path::PathBuf {
-    crate::store::data_dir().join("portal-token")
+// linux/uinput.h ioctls (_IOW('U', 100/101, int), _IOW('U', 3, struct uinput_setup), _IO('U', 1)).
+const UI_SET_EVBIT: libc::Ioctl = 0x4004_5564 as libc::Ioctl;
+const UI_SET_KEYBIT: libc::Ioctl = 0x4004_5565 as libc::Ioctl;
+const UI_DEV_SETUP: libc::Ioctl = 0x405c_5503 as libc::Ioctl;
+const UI_DEV_CREATE: libc::Ioctl = 0x5501 as libc::Ioctl;
+const _: () = assert!(std::mem::size_of::<libc::uinput_setup>() == 0x5c);
+
+fn keys(k: PasteKey) -> &'static [u16] {
+    match k {
+        PasteKey::ShiftInsert => &[KEY_LEFTSHIFT, KEY_INSERT],
+        PasteKey::CtrlV => &[KEY_LEFTCTRL, KEY_V],
+        PasteKey::CtrlShiftV => &[KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_V],
+    }
 }
 
-pub fn shift_insert() -> Result<(), Box<dyn std::error::Error>> {
-    pollster::block_on(async {
-        let rd = RemoteDesktop::new().await?;
-        let session = rd.create_session(Default::default()).await?;
-        let token = std::fs::read_to_string(token_path()).ok();
-        rd.select_devices(
-            &session,
-            SelectDevicesOptions::default()
-                .set_devices(DeviceType::KEYBOARD)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                .set_restore_token(token.as_deref()),
+/// Created on the first paste and kept for the daemon's lifetime: a new input device takes
+/// Mutter a moment to pick up, so recreating it per paste would drop the key presses.
+static KEYBOARD: Mutex<Option<File>> = Mutex::new(None);
+
+fn create() -> Result<File, Box<dyn std::error::Error>> {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .map_err(|e| format!("auto-paste needs write access to /dev/uinput ({e}); see README"))?;
+    let fd = f.as_raw_fd();
+    // SAFETY: plain-data C struct; all-zero is valid.
+    let mut setup: libc::uinput_setup = unsafe { std::mem::zeroed() };
+    setup.id.bustype = 0x06; // BUS_VIRTUAL
+    setup.id.version = 1;
+    for (d, s) in setup.name.iter_mut().zip(b"vclip auto-paste") {
+        *d = *s as libc::c_char;
+    }
+    let check = |r: libc::c_int| {
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "uinput setup failed: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    };
+    // SAFETY: ioctls on our own uinput fd with the argument types uinput.h defines.
+    unsafe {
+        check(libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int))?;
+        for k in [KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_V, KEY_INSERT] {
+            check(libc::ioctl(fd, UI_SET_KEYBIT, k as libc::c_int))?;
+        }
+        check(libc::ioctl(fd, UI_DEV_SETUP, &setup))?;
+        check(libc::ioctl(fd, UI_DEV_CREATE))?;
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(f)
+}
+
+fn event(f: &mut File, kind: u16, code: u16, value: i32) -> std::io::Result<()> {
+    // SAFETY: plain-data C struct; a zero timestamp makes the kernel fill it in.
+    let mut ev: libc::input_event = unsafe { std::mem::zeroed() };
+    ev.type_ = kind;
+    ev.code = code;
+    ev.value = value;
+    // SAFETY: reading the bytes of a fully initialised repr(C) struct.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&ev as *const libc::input_event).cast::<u8>(),
+            std::mem::size_of::<libc::input_event>(),
         )
-        .await?
-        .response()?;
-        let started = rd
-            .start(&session, None, Default::default())
-            .await?
-            .response()?;
-        if let Some(t) = started.restore_token() {
-            let _ = crate::store::write_private(&token_path(), t.as_bytes());
-        }
-        for (key, state) in [
-            (SHIFT_L, KeyState::Pressed),
-            (INSERT, KeyState::Pressed),
-            (INSERT, KeyState::Released),
-            (SHIFT_L, KeyState::Released),
-        ] {
-            rd.notify_keyboard_keysym(&session, key, state, Default::default())
-                .await?;
-        }
-        session.close().await?;
-        Ok(())
-    })
+    };
+    f.write_all(bytes)
+}
+
+fn send_key(f: &mut File, code: u16, down: bool) -> std::io::Result<()> {
+    event(f, EV_KEY, code, down as i32)?;
+    event(f, EV_SYN, 0, 0)?;
+    std::thread::sleep(Duration::from_millis(5));
+    Ok(())
+}
+
+pub fn press(key: PasteKey) -> Result<(), Box<dyn std::error::Error>> {
+    let mut guard = KEYBOARD.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(create()?);
+    }
+    let f = guard.as_mut().unwrap();
+    let ks = keys(key);
+    let mut res = Ok(());
+    for &k in ks {
+        res = res.and(send_key(f, k, true));
+    }
+    // Release everything even after an error, or a modifier would stay held on this keyboard.
+    for &k in ks.iter().rev() {
+        res = res.and(send_key(f, k, false));
+    }
+    Ok(res?)
 }

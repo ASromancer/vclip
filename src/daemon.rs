@@ -103,7 +103,7 @@ pub fn run() -> Result<()> {
     let sh2 = sh.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            // One thread per command: a paste waiting on the portal dialog must not block pin/delete.
+            // One thread per command: a paste (focus-return wait, first uinput setup) must not block pin/delete.
             let sh = sh2.clone();
             std::thread::spawn(move || {
                 if let Err(e) = handle_client(&sh, stream) {
@@ -145,7 +145,7 @@ fn wait_for(
             Some(Event::SelectionRequest(r)) => serve(sh, &r)?,
             Some(ev) => pending.push_back(ev),
             None if Instant::now() > deadline => return Ok(None),
-            // ponytail: 5ms poll while a transfer is in flight; switch to poll(2) on the fd if it ever shows in a profile.
+            // Limitation: 5ms poll while a transfer is in flight; switch to poll(2) on the fd if it ever shows in a profile.
             None => std::thread::sleep(Duration::from_millis(5)),
         }
     }
@@ -289,7 +289,7 @@ fn serve(sh: &Shared, r: &SelectionRequestEvent) -> Result<()> {
         conn.change_property32(PropMode::REPLACE, r.requestor, prop, AtomEnum::ATOM, &t)
             .is_ok()
     } else if let Some((atom, data)) = owned.iter().find(|(atom, _)| *atom == r.target) {
-        // ponytail: no INCR on send; payloads above Xwayland's max request size (~16 MB) fail to paste.
+        // Limitation: no INCR on send; payloads above Xwayland's max request size (~16 MB) fail to paste.
         conn.change_property8(PropMode::REPLACE, r.requestor, prop, *atom, data)
             .is_ok()
     } else {
@@ -364,7 +364,7 @@ fn handle_client(sh: &Shared, stream: UnixStream) -> Result<()> {
             if cmd == "paste" {
                 // Let the picker window close and focus return to the previous app.
                 std::thread::sleep(Duration::from_millis(150));
-                crate::paste::shift_insert()?;
+                crate::paste::press(store::Settings::load().paste_key)?;
             }
             return Ok(());
         }

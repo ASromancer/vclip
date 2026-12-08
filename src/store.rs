@@ -63,6 +63,74 @@ pub fn images_dir() -> PathBuf {
     data_dir().join("images")
 }
 
+/// Behaviour switches edited from the picker's settings page; missing keys take the defaults.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Settings {
+    /// Press the paste key in the app after choosing; off = only put the entry on the clipboard.
+    pub auto_paste: bool,
+    pub paste_key: PasteKey,
+    pub position: Position,
+    pub close_on_focus_loss: bool,
+    /// Type + time line on every card; off = compact cards with only the content.
+    pub show_header: bool,
+}
+
+/// Where the picker opens. Wayland tells no one where the text caret is, so Win+V's
+/// "at the caret" is not possible; these are fixed spots in the work area.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Position {
+    BottomRight,
+    BottomCenter,
+    Center,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PasteKey {
+    ShiftInsert,
+    CtrlV,
+    CtrlShiftV,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto_paste: true,
+            paste_key: PasteKey::ShiftInsert,
+            position: Position::BottomRight,
+            close_on_focus_loss: true,
+            show_header: true,
+        }
+    }
+}
+
+impl Settings {
+    fn path() -> PathBuf {
+        data_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read(Self::path())
+            .map(|b| Self::parse(&b))
+            .unwrap_or_default()
+    }
+
+    /// Missing keys take their defaults. A file that does not parse (e.g. a value from another
+    /// vclip version) falls back to all defaults; the next change in the settings page rewrites it.
+    fn parse(bytes: &[u8]) -> Self {
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        ensure_private_dirs();
+        if let Ok(bytes) = serde_json::to_vec_pretty(self)
+            && let Err(e) = write_private(&Self::path(), &bytes)
+        {
+            eprintln!("saving settings failed: {e}");
+        }
+    }
+}
+
 pub fn history_path() -> PathBuf {
     data_dir().join("history.json")
 }
@@ -456,5 +524,18 @@ mod tests {
         assert!(v.iter().any(|e| e.id == a && e.pinned));
         clear(&mut v);
         assert_eq!(v.len(), 1);
+    }
+
+    #[test]
+    fn settings_parse() {
+        assert_eq!(Settings::parse(b"{}"), Settings::default());
+        let s = Settings::parse(br#"{"auto_paste":false,"paste_key":"CtrlV"}"#);
+        assert!(!s.auto_paste);
+        assert_eq!(s.paste_key, PasteKey::CtrlV);
+        assert_eq!(s.position, Position::BottomRight);
+        assert_eq!(
+            Settings::parse(br#"{"paste_key":"Nope"}"#),
+            Settings::default()
+        );
     }
 }

@@ -1,10 +1,10 @@
-//! The picker window: a compact vertical card list modelled on the user's Copyous setup
+//! The picker window: a compact vertical card list modelled on a vertical Copyous layout
 //! (vertical, 330 px cards, 84 px tall, dark default theme, Win+V-like header).
 
-use crate::store::{self, Entry, Kind};
+use crate::store::{self, Entry, Kind, PasteKey, Position, Settings};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Margin,
-    Modifiers, Rect, RichText, Sense, Stroke, Vec2,
+    Modifiers, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -13,6 +13,8 @@ use std::sync::Arc;
 // Geometry (logical px) from the Copyous settings + local CSS override.
 const ITEM_W: f32 = 330.0;
 const ITEM_H: f32 = 84.0;
+/// Card height without the type/time line (Settings::show_header off).
+const ITEM_H_COMPACT: f32 = 62.0;
 const LIST_MARGIN: f32 = 8.0;
 const WIN_W: f32 = ITEM_W + 2.0 * LIST_MARGIN;
 const WIN_H: f32 = 440.0;
@@ -44,21 +46,35 @@ pub fn toggle() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
 
+    // The picker runs as an X11 client (Xwayland): on Wayland a client can neither place its
+    // window (Mutter centres it) nor keep it out of the taskbar/dock.
+    let size = Vec2::new(WIN_W, WIN_H);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Clipboard")
+        .with_app_id("vclip")
+        .with_inner_size(size)
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_window_type(egui::X11WindowType::Utility);
+    if let Some(area) = x11::work_area() {
+        // SAFETY: single-threaded here; no other thread reads the environment yet.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+        viewport = viewport.with_position(place(Settings::load().position, area, size));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Clipboard")
-            .with_app_id("vclip")
-            .with_inner_size([WIN_W, WIN_H])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top(),
+        viewport,
         ..Default::default()
     };
     let res = eframe::run_native(
         "vclip",
         options,
         Box::new(move |cc| {
+            // eframe maps the window after the first frame, so this still counts as initial state.
+            if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(cc) {
+                x11::skip_taskbar(h.as_raw());
+            }
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 // Any connection = "Super+V pressed again" → close (Copyous 'toggle' behaviour).
@@ -79,28 +95,41 @@ pub fn toggle() -> Result<(), Box<dyn std::error::Error>> {
 
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    for (name, path, family) in [
+    // Ubuntu Sans lacks 86 Vietnamese letters (ẻ, ỗ, ...); Noto right after it fills them in,
+    // like fontconfig fallback does for the shell. (slot = position in the family list)
+    for (name, path, family, slot) in [
         (
             "ubuntu-sans",
             "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf",
             FontFamily::Proportional,
+            0,
         ),
         (
             "ubuntu-sans-mono",
             "/usr/share/fonts/truetype/ubuntu/UbuntuSansMono[wght].ttf",
             FontFamily::Monospace,
+            0,
+        ),
+        (
+            "noto-sans",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            FontFamily::Proportional,
+            1,
+        ),
+        (
+            "noto-sans-mono",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            FontFamily::Monospace,
+            1,
         ),
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
                 .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-            // System font first; egui's bundled fonts stay as fallback for the icon glyphs.
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, name.into());
+            // System fonts first; egui's bundled fonts stay as fallback for the icon glyphs.
+            let list = fonts.families.entry(family).or_default();
+            list.insert(slot.min(list.len()), name.into());
         }
     }
     ctx.set_fonts(fonts);
@@ -123,6 +152,8 @@ struct Picker {
     selected: usize,
     scroll_to_selected: bool,
     had_focus: bool,
+    settings: Settings,
+    show_settings: bool,
 }
 
 impl Picker {
@@ -134,6 +165,8 @@ impl Picker {
             selected: 0,
             scroll_to_selected: false,
             had_focus: false,
+            settings: Settings::load(),
+            show_settings: false,
         }
     }
 
@@ -152,7 +185,12 @@ impl Picker {
     fn act(&mut self, ctx: &egui::Context, act: Action) {
         match act {
             Action::Paste(id) => {
-                send(&format!("paste {id}"));
+                let cmd = if self.settings.auto_paste {
+                    "paste"
+                } else {
+                    "copy"
+                };
+                send(&format!("{cmd} {id}"));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Action::Pin(id) => {
@@ -201,11 +239,16 @@ impl eframe::App for Picker {
         let focused = ctx.input(|i| i.focused);
         if focused {
             self.had_focus = true;
-        } else if self.had_focus {
+        } else if self.had_focus && self.settings.close_on_focus_loss {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        // Esc leaves the settings page first, then closes.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.show_settings {
+                self.show_settings = false;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
 
         let visible = self.visible();
@@ -217,6 +260,9 @@ impl eframe::App for Picker {
         // Keyboard navigation, taken before the search box can see the keys.
         let mut action = None;
         ctx.input_mut(|i| {
+            if self.show_settings {
+                return;
+            }
             if i.consume_key(Modifiers::NONE, Key::ArrowDown) && self.selected + 1 < visible.len() {
                 self.selected += 1;
                 self.scroll_to_selected = true;
@@ -275,6 +321,17 @@ impl eframe::App for Picker {
                             if clear.clicked() {
                                 action = Some(Action::Clear);
                             }
+                            let gear = ui
+                                .add(
+                                    egui::Button::new(icon("settings", 12.0, FG))
+                                        .min_size(btn)
+                                        .selected(self.show_settings)
+                                        .corner_radius(6),
+                                )
+                                .on_hover_text("Settings");
+                            if gear.clicked() {
+                                self.show_settings = !self.show_settings;
+                            }
                             let pin = ui
                                 .add(
                                     egui::Button::new(icon("pin", 12.0, FG))
@@ -319,7 +376,7 @@ impl eframe::App for Picker {
                                     .inner
                                 })
                                 .inner;
-                            if !r.has_focus() {
+                            if !r.has_focus() && !self.show_settings {
                                 r.request_focus();
                             }
                             if r.changed() {
@@ -329,39 +386,204 @@ impl eframe::App for Picker {
                     );
                 });
 
-            egui::ScrollArea::vertical()
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Frame::new()
-                        .inner_margin(Margin {
-                            left: 8,
-                            right: 8,
-                            top: 0,
-                            bottom: 8,
-                        })
-                        .show(ui, |ui| {
-                            if visible.is_empty() {
-                                empty_state(ui, !self.search.is_empty() || self.pinned_only);
-                            }
-                            let now = store::now();
-                            for (pos, &i) in visible.iter().enumerate() {
-                                let e = &self.entries[i];
-                                let is_sel = pos == self.selected;
-                                if let Some(a) =
-                                    card(ui, e, is_sel, now, is_sel && self.scroll_to_selected)
-                                {
-                                    action = Some(a);
+            if self.show_settings {
+                settings_page(ui, &mut self.settings);
+            } else {
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin {
+                                left: 8,
+                                right: 8,
+                                top: 0,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| {
+                                if visible.is_empty() {
+                                    empty_state(ui, !self.search.is_empty() || self.pinned_only);
                                 }
-                            }
-                            self.scroll_to_selected = false;
-                        });
-                });
+                                let now = store::now();
+                                let header = self.settings.show_header;
+                                for (pos, &i) in visible.iter().enumerate() {
+                                    let e = &self.entries[i];
+                                    let is_sel = pos == self.selected;
+                                    let scroll = is_sel && self.scroll_to_selected;
+                                    if let Some(a) = card(ui, e, is_sel, now, scroll, header) {
+                                        action = Some(a);
+                                    }
+                                }
+                                self.scroll_to_selected = false;
+                            });
+                    });
+            }
         }
 
         if let Some(a) = action {
             self.act(&ctx, a);
         }
+    }
+}
+
+/// Behaviour switches; every change is saved at once (the daemon reads the paste key per paste).
+fn settings_page(ui: &mut egui::Ui, s: &mut Settings) {
+    let before = s.clone();
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(14, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let text = |t: &str| RichText::new(t).size(BODY).color(FG);
+            let note = |t: &str| RichText::new(t).size(TIME).color(FG_DIM);
+            ui.checkbox(&mut s.auto_paste, text("Paste into the app after choosing"));
+            ui.add_enabled_ui(s.auto_paste, |ui| {
+                ui.indent("key", |ui| {
+                    ui.label(note("Paste key"));
+                    for (k, label) in [
+                        (PasteKey::ShiftInsert, "Shift+Insert (apps and terminals)"),
+                        (PasteKey::CtrlV, "Ctrl+V"),
+                        (PasteKey::CtrlShiftV, "Ctrl+Shift+V (terminals)"),
+                    ] {
+                        ui.radio_value(&mut s.paste_key, k, text(label));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(note("Open at"));
+            ui.horizontal(|ui| {
+                for (p, label) in [
+                    (Position::BottomRight, "Bottom right"),
+                    (Position::BottomCenter, "Bottom centre"),
+                    (Position::Center, "Centre"),
+                ] {
+                    ui.radio_value(&mut s.position, p, text(label));
+                }
+            });
+            ui.checkbox(
+                &mut s.close_on_focus_loss,
+                text("Close when another window is focused"),
+            );
+            ui.checkbox(&mut s.show_header, text("Show type and time on cards"));
+        });
+    if *s != before {
+        s.save();
+    }
+}
+
+/// Window top-left (logical px) for `position` inside the work area.
+fn place(position: Position, area: Rect, size: Vec2) -> Pos2 {
+    let m = 12.0;
+    let bottom = area.max.y - size.y - m;
+    let centre_x = area.center().x - size.x / 2.0;
+    match position {
+        Position::BottomRight => Pos2::new(area.max.x - size.x - m, bottom),
+        Position::BottomCenter => Pos2::new(centre_x, bottom),
+        Position::Center => area.center() - size / 2.0,
+    }
+}
+
+#[test]
+fn place_in_work_area() {
+    let a = Rect::from_min_size(Pos2::new(0.0, 32.0), Vec2::new(1000.0, 768.0));
+    let z = Vec2::new(300.0, 400.0);
+    assert_eq!(place(Position::BottomRight, a, z), Pos2::new(688.0, 388.0));
+    assert_eq!(place(Position::BottomCenter, a, z), Pos2::new(350.0, 388.0));
+    assert_eq!(place(Position::Center, a, z), Pos2::new(350.0, 216.0));
+}
+
+/// The X11 side of the picker window, through Xwayland.
+mod x11 {
+    use eframe::egui::{Pos2, Rect, Vec2};
+    use raw_window_handle::RawWindowHandle;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    /// `_NET_WORKAREA` (screen minus top bar and panels) in logical px, using the Xft.dpi scale
+    /// winit also uses. Without Xft.dpi winit guesses the scale from RandR, so this returns `None`
+    /// and the picker stays on Wayland. Limitation: one work area for all monitors (Mutter
+    /// publishes the union).
+    pub fn work_area() -> Option<Rect> {
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[screen].root;
+        let atom = |name: &str| {
+            Some(
+                conn.intern_atom(false, name.as_bytes())
+                    .ok()?
+                    .reply()
+                    .ok()?
+                    .atom,
+            )
+        };
+        let wa = conn
+            .get_property(
+                false,
+                root,
+                atom("_NET_WORKAREA")?,
+                AtomEnum::CARDINAL,
+                0,
+                4,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let v: Vec<u32> = wa.value32()?.collect();
+        let res = conn
+            .get_property(
+                false,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                0,
+                1 << 16,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let dpi = String::from_utf8_lossy(&res.value)
+            .lines()
+            .find_map(|l| l.strip_prefix("Xft.dpi:")?.trim().parse::<f32>().ok())?;
+        let s = dpi / 96.0;
+        let [x, y, w, h] = v.get(..4)?.try_into().ok()?;
+        Some(Rect::from_min_size(
+            Pos2::new(x as f32 / s, y as f32 / s),
+            Vec2::new(w as f32 / s, h as f32 / s),
+        ))
+    }
+
+    /// Set `_NET_WM_STATE_SKIP_TASKBAR`/`SKIP_PAGER` before the window is mapped, so docks,
+    /// taskbars and Alt+Tab leave the picker out (Mutter lists utility windows otherwise).
+    pub fn skip_taskbar(handle: RawWindowHandle) {
+        let window = match handle {
+            RawWindowHandle::Xlib(h) => h.window as u32,
+            RawWindowHandle::Xcb(h) => h.window.get(),
+            _ => return,
+        };
+        let Ok((conn, _)) = x11rb::connect(None) else {
+            return;
+        };
+        let atom = |name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .ok()?
+                .reply()
+                .ok()
+                .map(|r| r.atom)
+        };
+        let (Some(state), Some(task), Some(pager)) = (
+            atom("_NET_WM_STATE"),
+            atom("_NET_WM_STATE_SKIP_TASKBAR"),
+            atom("_NET_WM_STATE_SKIP_PAGER"),
+        ) else {
+            return;
+        };
+        let _ = conn.change_property32(
+            PropMode::APPEND,
+            window,
+            state,
+            AtomEnum::ATOM,
+            &[task, pager],
+        );
+        let _ = conn.flush();
     }
 }
 
@@ -371,7 +593,7 @@ fn screenshot_for_docs(ctx: &egui::Context) {
         return;
     };
     ctx.request_repaint();
-    if ctx.cumulative_pass_nr() != 5 {
+    if ctx.cumulative_pass_nr() != 30 {
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
@@ -439,6 +661,7 @@ const ICONS: &[(&str, &str)] = &[
     ("file", "text-x-generic"),
     ("folder", "folder"),
     ("pin", "view-pin"),
+    ("settings", "preferences-system"),
     ("clipboard", "edit-paste"),
     ("search-clipboard", "system-search"),
     ("user-trash", "user-trash"),
@@ -512,8 +735,16 @@ fn ago(now: u64, t: u64) -> String {
 }
 
 /// One clipboard card. Returns the action triggered by clicks.
-fn card(ui: &mut egui::Ui, e: &Entry, selected: bool, now: u64, scroll: bool) -> Option<Action> {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ITEM_W, ITEM_H), Sense::click());
+fn card(
+    ui: &mut egui::Ui,
+    e: &Entry,
+    selected: bool,
+    now: u64,
+    scroll: bool,
+    show_header: bool,
+) -> Option<Action> {
+    let h = if show_header { ITEM_H } else { ITEM_H_COMPACT };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ITEM_W, h), Sense::click());
     if scroll {
         resp.scroll_to_me(Some(Align::Center));
     }
@@ -553,10 +784,18 @@ fn card(ui: &mut egui::Ui, e: &Entry, selected: bool, now: u64, scroll: bool) ->
         inner.min + Vec2::new(6.0, 2.0),
         Vec2::new(inner.width() - 8.0, 20.0),
     );
-    let body = Rect::from_min_max(
-        egui::pos2(inner.min.x + 6.0, header.max.y + 2.0),
-        egui::pos2(inner.max.x - 6.0, inner.max.y - 2.0),
-    );
+    // Compact cards: the content starts at the top and leaves room for the pin/delete buttons.
+    let body = if show_header {
+        Rect::from_min_max(
+            egui::pos2(inner.min.x + 6.0, header.max.y + 2.0),
+            egui::pos2(inner.max.x - 6.0, inner.max.y - 2.0),
+        )
+    } else {
+        Rect::from_min_max(
+            egui::pos2(inner.min.x + 6.0, inner.min.y + 6.0),
+            egui::pos2(inner.max.x - 46.0, inner.max.y - 4.0),
+        )
+    };
 
     let mut hui = ui.new_child(
         egui::UiBuilder::new()
@@ -564,10 +803,12 @@ fn card(ui: &mut egui::Ui, e: &Entry, selected: bool, now: u64, scroll: bool) ->
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     hui.spacing_mut().item_spacing.x = 4.0;
-    hui.add(icon(kind_icon(e.kind), 11.0, FG_DIM));
-    hui.label(RichText::new(e.kind.title()).size(TITLE).color(FG_DIM));
-    hui.label(RichText::new("·").size(TIME).color(FG_FAINT));
-    hui.label(RichText::new(ago(now, e.time)).size(TIME).color(FG_FAINT));
+    if show_header {
+        hui.add(icon(kind_icon(e.kind), 11.0, FG_DIM));
+        hui.label(RichText::new(e.kind.title()).size(TITLE).color(FG_DIM));
+        hui.label(RichText::new("·").size(TIME).color(FG_FAINT));
+        hui.label(RichText::new(ago(now, e.time)).size(TIME).color(FG_FAINT));
+    }
     // Header buttons appear on hover (header-controls-visibility = visible-on-hover); pinned stays visible.
     if hovered || selected || e.pinned {
         hui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
