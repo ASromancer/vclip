@@ -2,7 +2,8 @@
 
 A Win+V-style clipboard history for GNOME on Wayland, written in Rust.
 
-Press **Super+V**, pick an entry, and vclip pastes it into the app you were typing in. It keeps text, code,
+Press **Super+V** while typing: the history opens right at the text cursor, you pick an entry, and vclip
+pastes it into the app. It keeps text, code,
 links, colours, images and files, and it runs **outside gnome-shell**, so a big copy never makes the desktop
 stutter (shell-extension clipboard managers do their work on the shell's UI thread).
 
@@ -15,6 +16,7 @@ stutter (shell-extension clipboard managers do their work on the shell's UI thre
 
 - History of the last 50 entries; pinned entries are kept forever.
 - Types: text, code, links, colours (`#rrggbb`), PNG images, files.
+- Opens at the text cursor, like Win+V (outside a text field: bottom centre, or a spot you choose).
 - Search as you type, keyboard navigation, pin and delete.
 - Auto-paste into the focused app: no portal, no consent dialog, no screen-sharing indicator.
 - Stays out of the taskbar, dock and Alt+Tab; closes when you click elsewhere.
@@ -25,6 +27,8 @@ stutter (shell-extension clipboard managers do their work on the shell's UI thre
 ## Requirements
 
 - GNOME on Wayland with Xwayland (tested on GNOME 50, Ubuntu 26.04)
+- IBus, for opening at the text cursor (GNOME uses it by default; without it the picker opens at the
+  fallback spot)
 - Rust stable (`cargo`)
 - For auto-paste: write access to `/dev/uinput` (see below). Without it vclip still works, but only copies
   the entry; you press the paste key yourself.
@@ -96,7 +100,8 @@ The gear button opens the settings. Changes apply at once and are saved to
 |---|---|
 | Paste into the app after choosing (off: only copy) | on |
 | Paste key: Shift+Insert, Ctrl+V, or Ctrl+Shift+V | Shift+Insert |
-| Open at: bottom right, bottom centre, or centre | bottom right |
+| Open at the text cursor | on |
+| Otherwise open at: bottom right, bottom centre, or centre | bottom centre |
 | Close when another window is focused | on |
 | Show type and time on cards (off: compact cards) | on |
 
@@ -106,7 +111,7 @@ Shift+Insert works in GTK and Qt apps, browsers and terminals. Ctrl+V does not p
 
 | Piece | What it does |
 |---|---|
-| `vclip daemon` | systemd user service. Watches `CLIPBOARD` through Xwayland (XFixes), stores the history in `~/.local/share/vclip/`, and owns the clipboard again for the entry you pick. |
+| `vclip daemon` | systemd user service. Watches `CLIPBOARD` through Xwayland (XFixes), stores the history in `~/.local/share/vclip/`, owns the clipboard again for the entry you pick, and tracks the text cursor. |
 | `vclip show` | The picker window (egui). A second `vclip show` closes the open one, so one shortcut toggles it. |
 | Auto-paste | After you pick an entry, the daemon presses the paste key on a kernel uinput virtual keyboard named "vclip auto-paste". |
 
@@ -117,9 +122,12 @@ Some design choices come from what GNOME's Wayland session allows:
   directions, so an X11 client watching with XFixes sees every copy.
 - **Picker as an X11 window.** A Wayland client can neither choose where its window opens (Mutter centres
   it) nor keep it out of the taskbar. As an X11 utility window with `_NET_WM_STATE_SKIP_TASKBAR`, the picker
-  opens at a fixed spot of the work area and stays out of docks and Alt+Tab.
-- **No "open at the caret".** Win+V opens where you type. On Wayland no third-party program can learn
-  where the text caret is, so the picker opens at a fixed spot instead (see Settings).
+  opens where vclip puts it and stays out of docks and Alt+Tab.
+- **Text cursor from IBus.** Wayland does not tell other programs where the text cursor is, but GNOME
+  Shell tells the input method, so it can place its candidate popup: it calls
+  `org.freedesktop.IBus.InputContext.SetCursorLocation` on the IBus bus. The daemon watches those calls
+  and remembers the cursor of the focused text field. Its match rules name only `SetCursorLocation`,
+  `FocusIn`, `FocusOut` and `Destroy`, so no key press or text from the input method reaches vclip.
 - **uinput for auto-paste.** The RemoteDesktop portal and Mutter's RemoteDesktop D-Bus API can press keys
   too, but GNOME then shows its screen-sharing indicator for at least 5 seconds on every paste.
 
@@ -131,6 +139,10 @@ at runtime; otherwise it uses the system Adwaita icons. No third-party artwork s
 
 ## Known limits
 
+- The text cursor is known only for apps that report it to the input method (tested with GTK and
+  Chromium-based apps). Elsewhere the picker opens at the fallback spot.
+- Opening at the text cursor assumes GNOME's default logical monitor layout. Apps that talk to IBus
+  directly with window-relative coordinates (`GTK_IM_MODULE=ibus` on Wayland) are not handled.
 - One work area is used for placement; on multi-monitor setups the picker opens relative to the combined
   work area that Mutter publishes.
 - The uinput keyboard sends physical key codes, so with a non-QWERTY layout Ctrl+V may press another letter.

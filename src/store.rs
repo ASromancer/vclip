@@ -70,14 +70,15 @@ pub struct Settings {
     /// Press the paste key in the app after choosing; off = only put the entry on the clipboard.
     pub auto_paste: bool,
     pub paste_key: PasteKey,
+    /// Open just below the text caret, like Win+V; `position` is used outside text fields.
+    pub at_caret: bool,
     pub position: Position,
     pub close_on_focus_loss: bool,
     /// Type + time line on every card; off = compact cards with only the content.
     pub show_header: bool,
 }
 
-/// Where the picker opens. Wayland tells no one where the text caret is, so Win+V's
-/// "at the caret" is not possible; these are fixed spots in the work area.
+/// Where the picker opens when there is no text caret to open at.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Position {
     BottomRight,
@@ -97,7 +98,8 @@ impl Default for Settings {
         Self {
             auto_paste: true,
             paste_key: PasteKey::ShiftInsert,
-            position: Position::BottomRight,
+            at_caret: true,
+            position: Position::BottomCenter,
             close_on_focus_loss: true,
             show_header: true,
         }
@@ -532,7 +534,8 @@ mod tests {
         let s = Settings::parse(br#"{"auto_paste":false,"paste_key":"CtrlV"}"#);
         assert!(!s.auto_paste);
         assert_eq!(s.paste_key, PasteKey::CtrlV);
-        assert_eq!(s.position, Position::BottomRight);
+        assert!(s.at_caret);
+        assert_eq!(s.position, Position::BottomCenter);
         assert_eq!(
             Settings::parse(br#"{"paste_key":"Nope"}"#),
             Settings::default()

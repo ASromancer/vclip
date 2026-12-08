@@ -8,7 +8,7 @@
 
 use crate::store::{self, Entry, Kind};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,6 +100,7 @@ pub fn run() -> Result<()> {
         owned: Mutex::new(Vec::new()),
     });
 
+    std::thread::spawn(crate::caret::watch);
     let sh2 = sh.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -340,11 +341,17 @@ fn set_clipboard(sh: &Shared, e: &Entry) -> Result<()> {
     Ok(())
 }
 
-/// Commands from the UI, one per connection: `paste ID`, `copy ID`, `pin ID`, `delete ID`, `clear`.
-fn handle_client(sh: &Shared, stream: UnixStream) -> Result<()> {
+/// Commands from the UI, one per connection: `paste ID`, `copy ID`, `pin ID`, `delete ID`, `clear`,
+/// and `caret`, answered with `x y w h logical|x11` or `none`.
+fn handle_client(sh: &Shared, mut stream: UnixStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
+    BufReader::new(&stream).read_line(&mut line)?;
+    if line.trim() == "caret" {
+        let reply = crate::caret::reply(crate::caret::current());
+        stream.write_all(reply.as_bytes())?;
+        return Ok(());
+    }
     let mut parts = line.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     let id: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);

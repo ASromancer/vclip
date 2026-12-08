@@ -12,6 +12,9 @@ categories = ["gui"]
 [dependencies]
 libc = "0.2.191"
 raw-window-handle = "0.6.2"
+zbus = { version = "6.6.0", default-features = false, features = ["default-rt"] }
+futures-core = "0.3.30"
+pollster = "1.0.3"
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
 egui_extras = { version = "0.38.0", features = ["image", "svg", "file"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

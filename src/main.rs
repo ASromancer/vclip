@@ -1,3 +1,4 @@
+mod caret;
 mod daemon;
 mod paste;
 mod store;
