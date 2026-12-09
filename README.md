@@ -64,20 +64,23 @@ cd vclip
 
 The script:
 
-- installs the binary to `~/.cargo/bin/vclip`;
-- enables and starts the `vclip.service` systemd user service (the clipboard watcher);
+- installs the binary with `cargo install` (to `~/.cargo/bin`, or `$CARGO_INSTALL_ROOT/bin` /
+  `$CARGO_HOME/bin` when set);
+- writes, enables and starts the `vclip.service` systemd user service (the clipboard watcher), pointing at
+  that binary;
 - binds **Super+V** to `vclip show`, removing GNOME's default Super+V (notification list);
 - disables the Copyous extension if it is enabled, since both want Super+V.
 
 ### Uninstall
 
 ```bash
-systemctl --user disable --now vclip.service
-rm ~/.config/systemd/user/vclip.service ~/.cargo/bin/vclip
-rm -r ~/.local/share/vclip    # history, images and settings
+./install.sh --uninstall
 ```
 
-Then remove the "vclip clipboard" shortcut in Settings → Keyboard → Custom Shortcuts.
+This stops and removes the service and the binary, removes the "vclip clipboard" shortcut and gives
+Super+V back to GNOME's notification list. Your history, images and settings stay in
+`~/.local/share/vclip`; the script prints the command to delete them. If it disabled Copyous, re-enable
+it with `gnome-extensions enable copyous@boerdereinar.dev`.
 
 ## Usage
 
@@ -136,6 +139,17 @@ Some design choices come from what GNOME's Wayland session allows:
 vclip draws with the Ubuntu Sans fonts and falls back to Noto Sans for letters Ubuntu Sans lacks (for
 example Vietnamese). If the Copyous extension is installed (enabled or not), vclip loads its symbolic icons
 at runtime; otherwise it uses the system Adwaita icons. No third-party artwork ships in this repository.
+
+## Troubleshooting
+
+### The picker opens at the fallback spot instead of the text cursor
+
+GNOME on Wayland passes the text cursor to IBus itself. If `GTK_IM_MODULE=ibus` is set in your
+environment (some `im-config` setups do this), GTK apps load IBus' own GTK module instead, which reports
+the cursor relative to the window; vclip cannot place that and falls back to the spot set in Settings.
+Check with `echo $GTK_IM_MODULE`. If it says `ibus`, find where it is set (`~/.profile`,
+`~/.config/environment.d/`, `/etc/environment`, or `im-config`), remove it and log in again. GNOME on
+Wayland does not need it.
 
 ## Known limits
 
