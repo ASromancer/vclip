@@ -100,7 +100,8 @@ if [[ $current != *"$path"* ]]; then
   gsettings set "$key" custom-keybindings "$new"
 fi
 gsettings set "$schema" name 'vclip clipboard'
-gsettings set "$schema" command "'$bin' show"
+# gsettings parses the value as a GVariant: a double-quoted string holding the shell-quoted path.
+gsettings set "$schema" command "\"'$bin' show\""
 gsettings set "$schema" binding '<Super>v'
 
 echo "vclip installed. Press Super+V."
