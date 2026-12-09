@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::*;
@@ -41,18 +41,45 @@ struct Shared {
     win: Window,
     atoms: Atoms,
     entries: Mutex<Vec<Entry>>,
+    /// Largest clipboard payload stored, in bytes: what fits in one property on send, so every
+    /// stored entry can be pasted back (no INCR on send).
+    limit: usize,
     /// What we serve while we own CLIPBOARD/PRIMARY: (target, bytes).
     owned: Mutex<Vec<(Atom, Vec<u8>)>>,
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Take the per-user daemon lock, held until the returned file is dropped (process exit).
+/// `None` when another daemon holds it. A lock, unlike probing the socket, cannot race.
+fn single_instance(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    // SAFETY: flock on a descriptor we own; no memory is passed.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(f));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(e)
+    }
+}
+
 pub fn run() -> Result<()> {
-    let sock = crate::socket_path("vclip.sock");
-    if UnixStream::connect(&sock).is_ok() {
+    let Some(_lock) = single_instance(&crate::socket_path("vclip.lock"))? else {
         eprintln!("vclip daemon already running");
         return Ok(());
-    }
+    };
+    let sock = crate::socket_path("vclip.sock");
+    // We hold the lock, so a socket file left here belongs to a dead daemon.
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
 
@@ -85,14 +112,32 @@ pub fn run() -> Result<()> {
     // Import Copyous only on the very first run: a history the user cleared must stay cleared.
     // Check before loading: a corrupt file gets moved aside by load_from and must not count as a first run.
     let first_run = !store::history_path().exists();
-    let mut entries = store::load_from(&store::history_path()).unwrap_or_default();
+    let (mut entries, complete) =
+        store::load_history(&store::history_path()).unwrap_or((Vec::new(), first_run));
     if first_run {
         entries = store::import_copyous();
         eprintln!("imported {} entries from Copyous", entries.len());
         store::save(&entries);
     }
+    if !complete && store::history_path().exists() {
+        // The skipped entries would be gone at the next save: keep the file as it is now.
+        let bad = store::history_path().with_extension(format!("json.bad-{}", store::now()));
+        match std::fs::copy(store::history_path(), &bad) {
+            Ok(_) => eprintln!("history kept as {}", bad.display()),
+            Err(e) => eprintln!("could not copy the history to {}: {e}", bad.display()),
+        }
+    }
+    // Images of entries that were skipped, moved aside or not readable may still be wanted,
+    // also by a history.json.bad-* copy: keep them all then.
+    let delete = complete && !store::has_bad_history();
+    if !delete {
+        eprintln!("keeping unused images while the history is incomplete or a .bad copy exists");
+    }
+    store::tidy_images(&store::images_dir(), &entries, delete);
 
+    let limit = (16 << 20).min(conn.maximum_request_bytes() - 1024);
     let sh = Arc::new(Shared {
+        limit,
         conn,
         win,
         atoms,
@@ -127,9 +172,27 @@ pub fn run() -> Result<()> {
                 }
             }
             Event::SelectionRequest(r) => serve(&sh, &r)?,
+            Event::SelectionClear(c) if c.owner == sh.win => release_owned(&sh)?,
             _ => {}
         }
     }
+}
+
+/// Free the served content once another client owns both CLIPBOARD and PRIMARY. Losing only
+/// one keeps it: Shift+Insert in a terminal still reads our PRIMARY after a copy elsewhere.
+fn release_owned(sh: &Shared) -> Result<()> {
+    // Held across the round trip: set_clipboard takes ownership under this lock, so a paste
+    // racing with this check is either seen as ours or runs after the clear.
+    let mut owned = sh.owned.lock().unwrap();
+    let clip = sh.conn.get_selection_owner(sh.atoms.CLIPBOARD)?.reply()?;
+    let primary = sh
+        .conn
+        .get_selection_owner(AtomEnum::PRIMARY.into())?
+        .reply()?;
+    if clip.owner != sh.win && primary.owner != sh.win {
+        *owned = Vec::new();
+    }
+    Ok(())
 }
 
 /// Wait for an event matching `pred`, answering selection requests meanwhile and
@@ -166,7 +229,8 @@ fn fetch(
     let notify = wait_for(
         sh,
         pending,
-        |e| matches!(e, Event::SelectionNotify(n) if n.requestor == win && n.selection == a.CLIPBOARD && n.target == target),
+        // `time` drops a late answer to an earlier fetch that timed out.
+        |e| matches!(e, Event::SelectionNotify(n) if n.requestor == win && n.selection == a.CLIPBOARD && n.target == target && n.time == time),
     )?;
     let Some(Event::SelectionNotify(n)) = notify else {
         return Ok(None);
@@ -174,14 +238,45 @@ fn fetch(
     if n.property == NONE {
         return Ok(None);
     }
+    // One 32-bit unit more than the limit: anything left over means too big.
     let reply = conn
-        .get_property(true, win, a.VCLIP_DATA, AtomEnum::ANY, 0, u32::MAX / 4)?
+        .get_property(
+            true,
+            win,
+            a.VCLIP_DATA,
+            AtomEnum::ANY,
+            0,
+            (sh.limit / 4 + 1) as u32,
+        )?
         .reply()?;
     conn.flush()?;
     if reply.type_ != a.INCR {
+        if reply.value.len() > sh.limit || reply.bytes_after > 0 {
+            // Not deleted by get_property while bytes remain.
+            conn.delete_property(win, a.VCLIP_DATA)?;
+            conn.flush()?;
+            eprintln!("skipped: over {} bytes", sh.limit);
+            return Ok(None);
+        }
         return Ok(Some(reply.value));
     }
     let mut buf = Vec::new();
+    // Past the limit, keep taking (and dropping) chunks for up to 5 s, so the owner is not left
+    // hanging and no late chunk lands in the next fetch. A transfer still running after that
+    // can leak one chunk into the next fetch (accepted in the spec). The INCR value is a
+    // lower bound.
+    let mut discard_until = None;
+    let over = |sh: &Shared| {
+        eprintln!("skipped: over {} bytes", sh.limit);
+        Some(Instant::now() + Duration::from_secs(5))
+    };
+    if reply
+        .value32()
+        .and_then(|mut v| v.next())
+        .is_some_and(|n| n as usize > sh.limit)
+    {
+        discard_until = over(sh);
+    }
     loop {
         let ev = wait_for(
             sh,
@@ -196,9 +291,19 @@ fn fetch(
             .reply()?;
         conn.flush()?;
         if chunk.value.is_empty() {
-            return Ok(Some(buf));
+            return Ok(discard_until.is_none().then_some(buf));
         }
-        buf.extend(chunk.value);
+        match discard_until {
+            Some(t) if Instant::now() > t => return Ok(None),
+            Some(_) => {}
+            None => {
+                buf.extend(chunk.value);
+                if buf.len() > sh.limit {
+                    buf = Vec::new();
+                    discard_until = over(sh);
+                }
+            }
+        }
     }
 }
 
@@ -223,14 +328,12 @@ fn capture(sh: &Shared, time: Timestamp, pending: &mut VecDeque<Event>) -> Resul
         fetch(sh, a.PNG, time, pending)?
             .filter(|d| !d.is_empty())
             .and_then(|png| {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                png.hash(&mut h);
-                let path = store::images_dir().join(format!("{:016x}.png", h.finish()));
+                let name = store::image_name(&png);
+                let path = store::images_dir().join(&name);
                 if !path.exists() {
                     store::write_private(&path, &png).ok()?;
                 }
-                Some((Kind::Image, path.to_string_lossy().into_owned()))
+                Some((Kind::Image, name))
             })
     } else {
         None
@@ -260,7 +363,8 @@ fn capture(sh: &Shared, time: Timestamp, pending: &mut VecDeque<Event>) -> Resul
             match target {
                 Some(t) => fetch(sh, t, time, pending)?
                     .map(|d| String::from_utf8_lossy(&d).into_owned())
-                    .filter(|s| !s.trim().is_empty())
+                    // Each invalid byte becomes 3 bytes of U+FFFD: check the limit again.
+                    .filter(|s| !s.trim().is_empty() && s.len() <= sh.limit)
                     .map(|s| (store::classify_text(&s), s)),
                 None => None,
             }
@@ -290,7 +394,7 @@ fn serve(sh: &Shared, r: &SelectionRequestEvent) -> Result<()> {
         conn.change_property32(PropMode::REPLACE, r.requestor, prop, AtomEnum::ATOM, &t)
             .is_ok()
     } else if let Some((atom, data)) = owned.iter().find(|(atom, _)| *atom == r.target) {
-        // Limitation: no INCR on send; payloads above Xwayland's max request size (~16 MB) fail to paste.
+        // No INCR on send: capture stores nothing larger than `limit`, which fits one request.
         conn.change_property8(PropMode::REPLACE, r.requestor, prop, *atom, data)
             .is_ok()
     } else {
@@ -314,7 +418,10 @@ fn serve(sh: &Shared, r: &SelectionRequestEvent) -> Result<()> {
 fn set_clipboard(sh: &Shared, e: &Entry) -> Result<()> {
     let a = &sh.atoms;
     let targets = match e.kind {
-        Kind::Image => vec![(a.PNG, std::fs::read(&e.content)?)],
+        Kind::Image => {
+            let path = store::image_path(&e.content).ok_or("image entry without a file name")?;
+            vec![(a.PNG, std::fs::read(path)?)]
+        }
         Kind::File | Kind::Files => {
             let paths: Vec<String> = e.content.lines().map(store::uri_to_path).collect();
             vec![
@@ -332,7 +439,9 @@ fn set_clipboard(sh: &Shared, e: &Entry) -> Result<()> {
             ]
         }
     };
-    *sh.owned.lock().unwrap() = targets;
+    // Lock held until the server has the requests, see release_owned.
+    let mut owned = sh.owned.lock().unwrap();
+    *owned = targets;
     sh.conn
         .set_selection_owner(sh.win, a.CLIPBOARD, CURRENT_TIME)?;
     sh.conn
@@ -342,13 +451,31 @@ fn set_clipboard(sh: &Shared, e: &Entry) -> Result<()> {
 }
 
 /// Commands from the UI, one per connection: `paste ID`, `copy ID`, `pin ID`, `delete ID`, `clear`,
-/// and `caret`, answered with `x y w h logical|x11` or `none`.
+/// `caret`, answered with `x y w h logical|x11` or `none`, and `status`, answered with
+/// `uinput=ok|denied caret=on|off`.
 fn handle_client(sh: &Shared, mut stream: UnixStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     if line.trim() == "caret" {
         let reply = crate::caret::reply(crate::caret::current());
+        stream.write_all(reply.as_bytes())?;
+        return Ok(());
+    }
+    if line.trim() == "status" {
+        let reply = format!(
+            "uinput={} caret={}\n",
+            if crate::paste::available() {
+                "ok"
+            } else {
+                "denied"
+            },
+            if crate::caret::tracking() {
+                "on"
+            } else {
+                "off"
+            }
+        );
         stream.write_all(reply.as_bytes())?;
         return Ok(());
     }
@@ -382,4 +509,23 @@ fn handle_client(sh: &Shared, mut stream: UnixStream) -> Result<()> {
     }
     store::save(&entries);
     Ok(())
+}
+
+#[test]
+fn second_daemon_does_not_get_the_lock() {
+    let dir = std::env::temp_dir().join(format!("vclip-lock-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vclip.lock");
+    let first = single_instance(&path).unwrap();
+    assert!(first.is_some(), "free lock is taken");
+    assert!(
+        single_instance(&path).unwrap().is_none(),
+        "held lock is refused"
+    );
+    drop(first);
+    assert!(
+        single_instance(&path).unwrap().is_some(),
+        "released lock is taken again"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
