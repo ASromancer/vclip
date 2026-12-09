@@ -29,15 +29,25 @@ pub fn current() -> Option<Caret> {
 /// Runs forever on its own thread; reconnects when IBus restarts.
 pub fn watch() {
     let mut failing = false;
+    let mut delay = 10;
     loop {
-        match pollster::block_on(run()) {
-            // Log once per outage, not every retry (no IBus = a line every 10 s otherwise).
+        let mut connected = false;
+        let res = pollster::block_on(run(&mut connected));
+        if connected {
+            // A new outage starts now: log it, and retry soon again.
+            failing = false;
+            delay = 10;
+        }
+        match res {
+            // Log once per outage, not every retry (no IBus = a line every retry otherwise).
             Err(e) if !failing => eprintln!("caret tracking off: {e}"),
             _ => {}
         }
         failing = true;
         *CARET.lock().unwrap() = None;
-        std::thread::sleep(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_secs(delay));
+        // 10, 20, 40, 60, 60 ... s: a machine without IBus is not polled every 10 s forever.
+        delay = (delay * 2).min(60);
     }
 }
 
@@ -45,7 +55,8 @@ const BUS: &str = "org.freedesktop.DBus";
 const IFACE: &str = "org.freedesktop.IBus.InputContext";
 const MEMBERS: [&str; 4] = ["SetCursorLocation", "FocusIn", "FocusOut", "Destroy"];
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// Sets `connected` once the match rules are in place.
+async fn run(connected: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
     let out = std::process::Command::new("ibus").arg("address").output()?;
     let addr = String::from_utf8(out.stdout)?.trim().to_owned();
     if !addr.starts_with("unix:") {
@@ -74,9 +85,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
     }
+    *connected = true;
     // GNOME Shell is the IBus panel; its input contexts report logical coordinates. At login
     // vclip can connect before the shell takes the name, so look again until it is known.
     let mut shell = String::new();
+    let mut looked_up: Option<std::time::Instant> = None;
     let mut tracker = Tracker::default();
     let mut stream = zbus::MessageStream::from(&conn);
     while let Some(msg) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
@@ -94,7 +107,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
-        if shell.is_empty() {
+        // At most one lookup per 5 s: without a panel every message would cost a bus call.
+        if shell.is_empty() && looked_up.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            looked_up = Some(std::time::Instant::now());
             shell = bus("GetNameOwner", "org.freedesktop.IBus.Panel".into())
                 .await
                 .ok()

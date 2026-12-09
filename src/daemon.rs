@@ -47,12 +47,36 @@ struct Shared {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Take the per-user daemon lock, held until the returned file is dropped (process exit).
+/// `None` when another daemon holds it. A lock, unlike probing the socket, cannot race.
+fn single_instance(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    // SAFETY: flock on a descriptor we own; no memory is passed.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(f));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(e)
+    }
+}
+
 pub fn run() -> Result<()> {
-    let sock = crate::socket_path("vclip.sock");
-    if UnixStream::connect(&sock).is_ok() {
+    let Some(_lock) = single_instance(&crate::socket_path("vclip.lock"))? else {
         eprintln!("vclip daemon already running");
         return Ok(());
-    }
+    };
+    let sock = crate::socket_path("vclip.sock");
+    // We hold the lock, so a socket file left here belongs to a dead daemon.
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
 
@@ -127,9 +151,27 @@ pub fn run() -> Result<()> {
                 }
             }
             Event::SelectionRequest(r) => serve(&sh, &r)?,
+            Event::SelectionClear(c) if c.owner == sh.win => release_owned(&sh)?,
             _ => {}
         }
     }
+}
+
+/// Free the served content once another client owns both CLIPBOARD and PRIMARY. Losing only
+/// one keeps it: Shift+Insert in a terminal still reads our PRIMARY after a copy elsewhere.
+fn release_owned(sh: &Shared) -> Result<()> {
+    // Held across the round trip: set_clipboard takes ownership under this lock, so a paste
+    // racing with this check is either seen as ours or runs after the clear.
+    let mut owned = sh.owned.lock().unwrap();
+    let clip = sh.conn.get_selection_owner(sh.atoms.CLIPBOARD)?.reply()?;
+    let primary = sh
+        .conn
+        .get_selection_owner(AtomEnum::PRIMARY.into())?
+        .reply()?;
+    if clip.owner != sh.win && primary.owner != sh.win {
+        *owned = Vec::new();
+    }
+    Ok(())
 }
 
 /// Wait for an event matching `pred`, answering selection requests meanwhile and
@@ -166,7 +208,8 @@ fn fetch(
     let notify = wait_for(
         sh,
         pending,
-        |e| matches!(e, Event::SelectionNotify(n) if n.requestor == win && n.selection == a.CLIPBOARD && n.target == target),
+        // `time` drops a late answer to an earlier fetch that timed out.
+        |e| matches!(e, Event::SelectionNotify(n) if n.requestor == win && n.selection == a.CLIPBOARD && n.target == target && n.time == time),
     )?;
     let Some(Event::SelectionNotify(n)) = notify else {
         return Ok(None);
@@ -332,7 +375,9 @@ fn set_clipboard(sh: &Shared, e: &Entry) -> Result<()> {
             ]
         }
     };
-    *sh.owned.lock().unwrap() = targets;
+    // Lock held until the server has the requests, see release_owned.
+    let mut owned = sh.owned.lock().unwrap();
+    *owned = targets;
     sh.conn
         .set_selection_owner(sh.win, a.CLIPBOARD, CURRENT_TIME)?;
     sh.conn
@@ -382,4 +427,23 @@ fn handle_client(sh: &Shared, mut stream: UnixStream) -> Result<()> {
     }
     store::save(&entries);
     Ok(())
+}
+
+#[test]
+fn second_daemon_does_not_get_the_lock() {
+    let dir = std::env::temp_dir().join(format!("vclip-lock-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vclip.lock");
+    let first = single_instance(&path).unwrap();
+    assert!(first.is_some(), "free lock is taken");
+    assert!(
+        single_instance(&path).unwrap().is_none(),
+        "held lock is refused"
+    );
+    drop(first);
+    assert!(
+        single_instance(&path).unwrap().is_some(),
+        "released lock is taken again"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -22,11 +22,6 @@ const KEY_INSERT: u16 = 110;
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 
-// linux/uinput.h ioctls (_IOW('U', 100/101, int), _IOW('U', 3, struct uinput_setup), _IO('U', 1)).
-const UI_SET_EVBIT: libc::Ioctl = 0x4004_5564 as libc::Ioctl;
-const UI_SET_KEYBIT: libc::Ioctl = 0x4004_5565 as libc::Ioctl;
-const UI_DEV_SETUP: libc::Ioctl = 0x405c_5503 as libc::Ioctl;
-const UI_DEV_CREATE: libc::Ioctl = 0x5501 as libc::Ioctl;
 const _: () = assert!(std::mem::size_of::<libc::uinput_setup>() == 0x5c);
 
 fn keys(k: PasteKey) -> &'static [u16] {
@@ -41,7 +36,28 @@ fn keys(k: PasteKey) -> &'static [u16] {
 /// Mutter a moment to pick up, so recreating it per paste would drop the key presses.
 static KEYBOARD: Mutex<Option<File>> = Mutex::new(None);
 
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+)))]
 fn create() -> Result<File, Box<dyn std::error::Error>> {
+    Err("auto-paste is not supported on this CPU architecture".into())
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
+fn create() -> Result<File, Box<dyn std::error::Error>> {
+    // linux/uinput.h ioctls (_IOW('U', 100/101, int), _IOW('U', 3, struct uinput_setup),
+    // _IO('U', 1)) in the generic _IOC encoding. mips, powerpc, sparc, ... encode them
+    // differently, so auto-paste is only built where these numbers are right.
+    const UI_SET_EVBIT: libc::Ioctl = 0x4004_5564 as libc::Ioctl;
+    const UI_SET_KEYBIT: libc::Ioctl = 0x4004_5565 as libc::Ioctl;
+    const UI_DEV_SETUP: libc::Ioctl = 0x405c_5503 as libc::Ioctl;
+    const UI_DEV_CREATE: libc::Ioctl = 0x5501 as libc::Ioctl;
     let f = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/uinput")
@@ -64,11 +80,12 @@ fn create() -> Result<File, Box<dyn std::error::Error>> {
             ))
         }
     };
-    // SAFETY: ioctls on our own uinput fd with the argument types uinput.h defines.
+    // SAFETY: ioctls on our own uinput fd. Integer arguments go through the variadic call as
+    // `unsigned long`, the type the kernel reads them as.
     unsafe {
-        check(libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int))?;
+        check(libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_ulong))?;
         for k in [KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_V, KEY_INSERT] {
-            check(libc::ioctl(fd, UI_SET_KEYBIT, k as libc::c_int))?;
+            check(libc::ioctl(fd, UI_SET_KEYBIT, k as libc::c_ulong))?;
         }
         check(libc::ioctl(fd, UI_DEV_SETUP, &setup))?;
         check(libc::ioctl(fd, UI_DEV_CREATE))?;

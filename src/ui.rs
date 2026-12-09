@@ -153,6 +153,11 @@ pub fn toggle() -> Result<(), Box<dyn std::error::Error>> {
         let _ = SOCK_ID.set(id);
     }
     OPEN.store(true, Ordering::SeqCst);
+    let work_area = x11::work_area();
+    if work_area.is_some() {
+        // SAFETY: no other thread exists yet (the listener below is spawned after this).
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
     // Listen at once, not after GL init: a live picker must always answer quickly, or the next
     // run would take it for a stale path and open a second picker.
     std::thread::spawn(move || {
@@ -174,9 +179,7 @@ pub fn toggle() -> Result<(), Box<dyn std::error::Error>> {
         .with_transparent(true)
         .with_always_on_top()
         .with_window_type(egui::X11WindowType::Utility);
-    if let Some((area, scale)) = x11::work_area() {
-        // SAFETY: single-threaded here; no other thread reads the environment yet.
-        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    if let Some((area, scale)) = work_area {
         let s = Settings::load();
         let pos = match s.at_caret.then(|| caret(scale)).flatten() {
             Some(c) => at_caret(c, area, size),
