@@ -1,7 +1,7 @@
 //! Clipboard history: a JSON file written by the daemon, read by the UI.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HISTORY_LENGTH: usize = 50;
@@ -35,7 +35,8 @@ impl Kind {
 pub struct Entry {
     pub id: u64,
     pub kind: Kind,
-    /// Text for text kinds, PNG path for Image, newline-separated file:// URIs for File(s).
+    /// Text for text kinds, PNG file name in `images_dir()` for Image (older histories: an
+    /// absolute path, reduced to its file name on load), newline-separated file:// URIs for File(s).
     pub content: String,
     #[serde(default)]
     pub pinned: bool,
@@ -61,6 +62,63 @@ pub fn data_dir() -> PathBuf {
 
 pub fn images_dir() -> PathBuf {
     data_dir().join("images")
+}
+
+/// `dir/<file name of name>`. Never leaves `dir`, whatever a hand-edited history says.
+fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    Path::new(name).file_name().map(|f| dir.join(f))
+}
+
+/// The PNG file of an Image entry.
+pub fn image_path(content: &str) -> Option<PathBuf> {
+    file_in(&images_dir(), content)
+}
+
+/// File name for a captured PNG. FNV-1a, a fixed algorithm, so the same image keeps its name
+/// across Rust versions (std's DefaultHasher makes no such promise).
+pub fn image_name(png: &[u8]) -> String {
+    let h = png.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{h:016x}.png")
+}
+
+/// At daemon start: make the regular files directly in `dir` owner-only and, with `delete`,
+/// delete the `*.png` (and leftover `*.tmp`) files among them that no entry refers to: no Image
+/// entry, and no File entry (a file copied from `dir` in the file manager).
+pub fn tidy_images(dir: &Path, entries: &[Entry], delete: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let files: Vec<String> = entries
+        .iter()
+        .filter(|e| matches!(e.kind, Kind::File | Kind::Files))
+        .flat_map(|e| e.content.lines().map(uri_to_path))
+        .filter(|p| Path::new(p).parent() == Some(dir))
+        .collect();
+    let keep: std::collections::HashSet<&std::ffi::OsStr> = entries
+        .iter()
+        .filter(|e| e.kind == Kind::Image)
+        .map(|e| e.content.as_str())
+        .chain(files.iter().map(String::as_str))
+        .filter_map(|c| Path::new(c).file_name())
+        .collect();
+    let mut removed = 0;
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !f.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = f.file_name();
+        let ext = Path::new(&name).extension().and_then(|e| e.to_str());
+        if delete && matches!(ext, Some("png" | "tmp")) && !keep.contains(name.as_os_str()) {
+            if std::fs::remove_file(f.path()).is_ok() {
+                removed += 1;
+            }
+        } else {
+            let _ = std::fs::set_permissions(f.path(), std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    if removed > 0 {
+        eprintln!("removed {removed} unused image files");
+    }
 }
 
 /// Behaviour switches edited from the picker's settings page; missing keys take the defaults.
@@ -117,10 +175,21 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    /// Missing keys take their defaults. A file that does not parse (e.g. a value from another
-    /// vclip version) falls back to all defaults; the next change in the settings page rewrites it.
+    /// Missing keys, and keys whose value does not parse (e.g. from another vclip version),
+    /// take their defaults; the other keys are kept. Not a JSON object: all defaults.
     fn parse(bytes: &[u8]) -> Self {
-        serde_json::from_slice(bytes).unwrap_or_default()
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(bytes) else {
+            return Self::default();
+        };
+        let mut good = serde_json::to_value(Self::default()).unwrap_or_default();
+        for (k, v) in map {
+            let mut next = good.clone();
+            next[k] = v;
+            if serde_json::from_value::<Self>(next.clone()).is_ok() {
+                good = next;
+            }
+        }
+        serde_json::from_value(good).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -150,7 +219,7 @@ pub fn ensure_private_dirs() {
 }
 
 /// Write `bytes` to `path` atomically (tmp + rename) with mode 0600.
-pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("tmp");
@@ -165,19 +234,56 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     std::fs::rename(&tmp, path)
 }
 
-/// `None` if there is no history file yet. A file that fails to parse is moved aside
+/// Whether a `history.json.bad-*` copy exists: images only it refers to must be kept.
+pub fn has_bad_history() -> bool {
+    std::fs::read_dir(data_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with("history.json.bad-")
+        })
+}
+
+/// `None` if there is no history file yet. Entries that do not parse (e.g. a kind from a newer
+/// vclip) are skipped. A file that is not a JSON array is moved aside
 /// (`history.json.bad-<unix time>`) so it is never overwritten, and an empty history is used.
-pub fn load_from(path: &std::path::Path) -> Option<Vec<Entry>> {
+pub fn load_from(path: &Path) -> Option<Vec<Entry>> {
+    load_history(path).map(|(v, _)| v)
+}
+
+/// `load_from`, plus whether every entry was read (nothing skipped, nothing moved aside).
+pub fn load_history(path: &Path) -> Option<(Vec<Entry>, bool)> {
     let bytes = std::fs::read(path).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(v) => Some(v),
+    let items: Vec<serde_json::Value> = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
         Err(e) => {
             let bad = path.with_extension(format!("json.bad-{}", now()));
             eprintln!("history unreadable ({e}); moved to {}", bad.display());
             let _ = std::fs::rename(path, &bad);
-            Some(Vec::new())
+            return Some((Vec::new(), false));
+        }
+    };
+    let total = items.len();
+    let mut entries: Vec<Entry> = items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
+    if entries.len() < total {
+        eprintln!(
+            "history: skipped {} unreadable entries",
+            total - entries.len()
+        );
+    }
+    for e in entries.iter_mut().filter(|e| e.kind == Kind::Image) {
+        if let Some(name) = Path::new(&e.content).file_name() {
+            e.content = name.to_string_lossy().into_owned();
         }
     }
+    let complete = entries.len() == total;
+    Some((entries, complete))
 }
 
 pub fn load() -> Vec<Entry> {
@@ -193,8 +299,10 @@ pub fn save(entries: &[Entry]) {
 }
 
 fn drop_entry_files(e: &Entry) {
-    if e.kind == Kind::Image {
-        let _ = std::fs::remove_file(&e.content);
+    if e.kind == Kind::Image
+        && let Some(path) = image_path(&e.content)
+    {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -419,7 +527,7 @@ pub fn import_copyous() -> Vec<Entry> {
                 if write_private(&dst, &png).is_err() {
                     continue;
                 }
-                out.push((Kind::Image, dst.to_string_lossy().into_owned(), e));
+                out.push((Kind::Image, format!("copyous-{i}.png"), e));
                 continue;
             }
             "File" => Kind::File,
@@ -526,6 +634,123 @@ mod tests {
         assert!(v.iter().any(|e| e.id == a && e.pinned));
         clear(&mut v);
         assert_eq!(v.len(), 1);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vclip-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn t12_one_bad_entry_does_not_hide_the_others() {
+        let dir = temp("t12");
+        let path = dir.join("history.json");
+        std::fs::write(
+            &path,
+            br#"[{"id":4,"kind":"Text","content":"a","time":4},
+                 {"id":3,"kind":"Hologram","content":"?","time":3},
+                 {"id":2,"kind":"Link","content":"https://x","pinned":true,"time":2},
+                 {"id":1,"kind":"Image","content":"/old/home/.local/share/vclip/images/ab.png","time":1}]"#,
+        )
+        .unwrap();
+        let (v, complete) = load_history(&path).unwrap();
+        assert!(!complete);
+        assert_eq!(v.iter().map(|e| e.id).collect::<Vec<_>>(), [4, 2, 1]);
+        assert!(path.exists(), "file is not moved aside");
+        assert_eq!(
+            v[2].content, "ab.png",
+            "old absolute image path becomes a file name"
+        );
+        assert_eq!(load_from(&path).map(|v| v.len()), Some(3));
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(
+            load_history(&path).map(|(v, c)| (v.len(), c)),
+            Some((0, false))
+        );
+        assert!(!path.exists(), "not an array: moved aside");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn image_files_stay_in_the_images_dir() {
+        let d = std::path::Path::new("/data/images");
+        assert_eq!(file_in(d, "ab.png"), Some(d.join("ab.png")));
+        assert_eq!(file_in(d, "/etc/passwd"), Some(d.join("passwd")));
+        assert_eq!(file_in(d, ".."), None);
+        assert_eq!(file_in(d, ""), None);
+        // FNV-1a 64 of "a": the name must not depend on the Rust version.
+        assert_eq!(image_name(b"a"), "af63dc4c8601ec8c.png");
+    }
+
+    #[test]
+    fn tidy_images_deletes_only_orphans() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("tidy");
+        for f in [
+            "kept.png",
+            "old-abs.png",
+            "orphan.png",
+            "orphan.tmp",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+            std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o664)).unwrap();
+        }
+        std::fs::create_dir(dir.join("sub.png")).unwrap();
+        let entry = |kind, content: &str| Entry {
+            id: 1,
+            kind,
+            content: content.into(),
+            pinned: false,
+            time: 0,
+        };
+        let copied = format!("file://{}", dir.join("copied.png").display());
+        std::fs::write(dir.join("copied.png"), b"x").unwrap();
+        let entries = [
+            entry(Kind::File, &copied),
+            entry(Kind::Image, "kept.png"),
+            entry(Kind::Image, "/somewhere/else/old-abs.png"),
+            entry(Kind::Text, "orphan.png"),
+        ];
+        tidy_images(&dir, &entries, false);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            7,
+            "delete=false deletes nothing"
+        );
+        tidy_images(&dir, &entries, true);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "copied.png",
+                "kept.png",
+                "notes.txt",
+                "old-abs.png",
+                "sub.png"
+            ]
+        );
+        for f in ["kept.png", "old-abs.png", "notes.txt"] {
+            let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{f}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_keep_good_fields() {
+        let s = Settings::parse(br#"{"auto_paste":false,"paste_key":"Nope","position":"Center"}"#);
+        assert!(!s.auto_paste);
+        assert_eq!(s.paste_key, PasteKey::ShiftInsert);
+        assert_eq!(s.position, Position::Center);
+        assert_eq!(Settings::parse(b"not json"), Settings::default());
     }
 
     #[test]

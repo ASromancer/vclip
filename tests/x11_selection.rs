@@ -422,9 +422,8 @@ fn mode_of(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// Image entries name a file in images/ (older histories: an absolute path).
-fn image_path(d: &Daemon, content: &str) -> PathBuf {
-    d.data().join("images").join(content)
+fn image_path(d: &Daemon, name: &str) -> PathBuf {
+    d.data().join("images").join(name)
 }
 
 fn image_files(d: &Daemon) -> Vec<PathBuf> {
@@ -494,7 +493,9 @@ fn t4_png_only_is_image() {
     });
     assert_eq!(h.len(), 1);
     assert_eq!(h[0]["kind"], "Image");
-    let path = image_path(&d, h[0]["content"].as_str().unwrap());
+    let name = h[0]["content"].as_str().unwrap();
+    assert!(!name.contains('/'), "history stores a file name: {name}");
+    let path = image_path(&d, name);
     assert_eq!(std::fs::read(&path).unwrap(), png);
     assert_eq!(mode_of(&path), 0o600);
 }
@@ -705,4 +706,55 @@ fn t11_two_daemons_one_survives() {
     live.wait_ready();
     copy_text(&x, live, "one daemon");
     assert!(a.log().contains("already running"));
+}
+
+#[test]
+fn t13_startup_removes_only_orphan_images() {
+    let Some((x, _g)) = display() else { return };
+    let image = r#"[{"id":1,"kind":"Image","content":"/old/place/kept.png","time":1}]"#;
+    for (history, old_bad_copy, orphan_kept) in [
+        // Old absolute path still counts as a reference; the orphan goes.
+        (image, false, false),
+        // A history.json.bad-* copy may refer to the "orphan": nothing is deleted.
+        (image, true, true),
+        // An entry could not be read: it may own the "orphan", so nothing is deleted, and
+        // the file is copied aside before the next save drops that entry.
+        (
+            r#"[{"id":2,"kind":"Hologram","content":"orphan.png","time":2},
+                {"id":1,"kind":"Image","content":"kept.png","time":1}]"#,
+            false,
+            true,
+        ),
+    ] {
+        let dir = temp_dir();
+        let images = dir.join("data/vclip/images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(dir.join("data/vclip/history.json"), history).unwrap();
+        std::fs::write(images.join("kept.png"), b"\x89PNG kept").unwrap();
+        std::fs::write(images.join("orphan.png"), b"\x89PNG orphan").unwrap();
+        if old_bad_copy {
+            std::fs::write(dir.join("data/vclip/history.json.bad-1"), "[]").unwrap();
+        }
+        let mut d = Daemon::spawn(&x, &dir, true);
+        d.wait_ready();
+        let bad_copies = std::fs::read_dir(d.data())
+            .unwrap()
+            .flatten()
+            .filter(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with("history.json.bad-")
+            })
+            .count();
+        assert_eq!(bad_copies > 0, orphan_kept, "{history}");
+        assert!(images.join("kept.png").exists());
+        assert_eq!(images.join("orphan.png").exists(), orphan_kept, "{history}");
+        assert_eq!(mode_of(&images.join("kept.png")), 0o600);
+        // The kept image is served back.
+        d.send("copy 1").unwrap();
+        assert_eq!(
+            request(&x, "image/png").map(|(_, data)| data),
+            Some(b"\x89PNG kept".to_vec())
+        );
+    }
 }

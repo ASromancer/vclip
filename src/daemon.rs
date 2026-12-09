@@ -112,12 +112,28 @@ pub fn run() -> Result<()> {
     // Import Copyous only on the very first run: a history the user cleared must stay cleared.
     // Check before loading: a corrupt file gets moved aside by load_from and must not count as a first run.
     let first_run = !store::history_path().exists();
-    let mut entries = store::load_from(&store::history_path()).unwrap_or_default();
+    let (mut entries, complete) =
+        store::load_history(&store::history_path()).unwrap_or((Vec::new(), first_run));
     if first_run {
         entries = store::import_copyous();
         eprintln!("imported {} entries from Copyous", entries.len());
         store::save(&entries);
     }
+    if !complete && store::history_path().exists() {
+        // The skipped entries would be gone at the next save: keep the file as it is now.
+        let bad = store::history_path().with_extension(format!("json.bad-{}", store::now()));
+        match std::fs::copy(store::history_path(), &bad) {
+            Ok(_) => eprintln!("history kept as {}", bad.display()),
+            Err(e) => eprintln!("could not copy the history to {}: {e}", bad.display()),
+        }
+    }
+    // Images of entries that were skipped, moved aside or not readable may still be wanted,
+    // also by a history.json.bad-* copy: keep them all then.
+    let delete = complete && !store::has_bad_history();
+    if !delete {
+        eprintln!("keeping unused images while the history is incomplete or a .bad copy exists");
+    }
+    store::tidy_images(&store::images_dir(), &entries, delete);
 
     let limit = (16 << 20).min(conn.maximum_request_bytes() - 1024);
     let sh = Arc::new(Shared {
@@ -312,14 +328,12 @@ fn capture(sh: &Shared, time: Timestamp, pending: &mut VecDeque<Event>) -> Resul
         fetch(sh, a.PNG, time, pending)?
             .filter(|d| !d.is_empty())
             .and_then(|png| {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                png.hash(&mut h);
-                let path = store::images_dir().join(format!("{:016x}.png", h.finish()));
+                let name = store::image_name(&png);
+                let path = store::images_dir().join(&name);
                 if !path.exists() {
                     store::write_private(&path, &png).ok()?;
                 }
-                Some((Kind::Image, path.to_string_lossy().into_owned()))
+                Some((Kind::Image, name))
             })
     } else {
         None
@@ -404,7 +418,10 @@ fn serve(sh: &Shared, r: &SelectionRequestEvent) -> Result<()> {
 fn set_clipboard(sh: &Shared, e: &Entry) -> Result<()> {
     let a = &sh.atoms;
     let targets = match e.kind {
-        Kind::Image => vec![(a.PNG, std::fs::read(&e.content)?)],
+        Kind::Image => {
+            let path = store::image_path(&e.content).ok_or("image entry without a file name")?;
+            vec![(a.PNG, std::fs::read(path)?)]
+        }
         Kind::File | Kind::Files => {
             let paths: Vec<String> = e.content.lines().map(store::uri_to_path).collect();
             vec![
