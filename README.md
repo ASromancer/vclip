@@ -154,7 +154,8 @@ at runtime; otherwise it uses the system Adwaita icons. No third-party artwork s
 
 ```bash
 cargo test
-cargo clippy
+cargo clippy --all-targets -- -D warnings
+xvfb-run -a sh -c 'VCLIP_TEST_DISPLAY="$DISPLAY" cargo test'   # X11 integration tests, on Xvfb only
 VCLIP_SCREENSHOT=out.png XDG_DATA_HOME=/tmp/demo cargo run --release -- show   # render and save a screenshot
 ```
 
