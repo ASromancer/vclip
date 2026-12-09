@@ -154,6 +154,15 @@ impl Daemon {
         })
     }
 
+    fn rss_kb(&self) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id())).unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap()
+    }
+
     fn alive(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
     }
@@ -205,6 +214,8 @@ enum Mode {
     Normal,
     /// Send data larger than one chunk with the INCR protocol.
     Incr,
+    /// INCR announcing a size of 0 (the announced size is only a lower bound).
+    IncrNoSize,
     /// Own the selection but never answer.
     Silent,
 }
@@ -214,6 +225,8 @@ const CHUNK: usize = 64 * 1024;
 /// A selection owner on its own connection, serving CLIPBOARD until it loses it or is dropped.
 struct Owner {
     stop: Arc<AtomicBool>,
+    /// Set once an INCR transfer has sent its last (empty) chunk.
+    sent_all: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -248,11 +261,13 @@ fn own(display: &str, targets: &[(&str, &[u8])], mode: Mode) -> Owner {
     );
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    let sent_all = Arc::new(AtomicBool::new(false));
+    let sent_all2 = sent_all.clone();
     let thread = std::thread::spawn(move || {
         while !stop2.load(Ordering::SeqCst) {
             match conn.poll_for_event().unwrap() {
                 Some(Event::SelectionRequest(r)) if mode != Mode::Silent => {
-                    answer(&conn, &list, mode, &r, &stop2)
+                    answer(&conn, &list, mode, &r, &stop2, &sent_all2)
                 }
                 Some(Event::SelectionClear(_)) => return,
                 Some(_) => {}
@@ -262,6 +277,7 @@ fn own(display: &str, targets: &[(&str, &[u8])], mode: Mode) -> Owner {
     });
     Owner {
         stop,
+        sent_all,
         thread: Some(thread),
     }
 }
@@ -287,6 +303,7 @@ fn answer(
     mode: Mode,
     r: &SelectionRequestEvent,
     stop: &AtomicBool,
+    sent_all: &AtomicBool,
 ) {
     if let Mode::Delayed(t) = mode {
         std::thread::sleep(t);
@@ -307,7 +324,7 @@ fn answer(
     let Some((ty, data)) = list.iter().find(|(a, _)| *a == r.target) else {
         return notify(conn, r, NONE);
     };
-    if mode != Mode::Incr || data.len() <= CHUNK {
+    if mode == Mode::Normal || data.len() <= CHUNK {
         conn.change_property8(PropMode::REPLACE, r.requestor, prop, *ty, data)
             .unwrap();
         return notify(conn, r, prop);
@@ -325,7 +342,11 @@ fn answer(
         r.requestor,
         prop,
         incr,
-        &[data.len() as u32],
+        &[if mode == Mode::Incr {
+            data.len() as u32
+        } else {
+            0
+        }],
     )
     .unwrap();
     notify(conn, r, prop);
@@ -349,6 +370,7 @@ fn answer(
             .unwrap();
         conn.flush().unwrap();
     }
+    sent_all.store(true, Ordering::SeqCst);
     let _ = conn.change_window_attributes(
         r.requestor,
         &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
@@ -550,6 +572,64 @@ fn t7_copy_command_serves_entry() {
         request(&x, "UTF8_STRING"),
         Some(("UTF8_STRING".into(), b"older".to_vec()))
     );
+}
+
+/// The daemon's capture limit on this X server (spec WP1).
+fn limit(display: &str) -> usize {
+    let (conn, _) = x11rb::connect(Some(display)).unwrap();
+    (16 << 20).min(conn.maximum_request_bytes() - 1024)
+}
+
+#[test]
+fn t8_over_limit_incr_is_skipped() {
+    let Some((x, _g)) = display() else { return };
+    // Refused from the announced size, and found out while receiving.
+    for mode in [Mode::Incr, Mode::IncrNoSize] {
+        let mut d = Daemon::start(&x);
+        let big = vec![b'x'; 20 << 20];
+        // The owner keeps sending after the skip: the daemon must take its remaining chunks,
+        // or the next fetch's delete_property would pull one into the next copy.
+        let o = own(&x, &[("UTF8_STRING", &big)], mode);
+        wait_until("the skip log line", Duration::from_secs(10), || {
+            d.log().contains("skipped: over").then_some(())
+        });
+        wait_until(
+            "the daemon to take every chunk",
+            Duration::from_secs(10),
+            || o.sent_all.load(Ordering::SeqCst).then_some(()),
+        );
+        let h = copy_text(&x, &d, "small");
+        assert_eq!(h.len(), 1, "only the small copy is stored");
+        assert!(d.alive());
+        let rss = d.rss_kb();
+        eprintln!("daemon RSS after a 20 MiB copy: {rss} kB");
+        assert!(rss < 20 * 1024, "daemon RSS {rss} kB");
+        assert!(!d.log().contains("xxxx"), "no clipboard content in the log");
+    }
+}
+
+#[test]
+fn t8_over_limit_single_property_is_skipped() {
+    let Some((x, _g)) = display() else { return };
+    let mut d = Daemon::start(&x);
+    let big = vec![b'y'; limit(&x) + 500];
+    let _o = own(&x, &[("UTF8_STRING", &big)], Mode::Normal);
+    wait_until("the skip log line", Duration::from_secs(10), || {
+        d.log().contains("skipped: over").then_some(())
+    });
+    let h = copy_text(&x, &d, "small");
+    assert_eq!(h.len(), 1, "only the small copy is stored");
+    assert!(d.alive());
+}
+
+#[test]
+fn t8_at_limit_is_stored() {
+    let Some((x, _g)) = display() else { return };
+    let d = Daemon::start(&x);
+    let text = "z".repeat(limit(&x));
+    let _o = own(&x, &[("UTF8_STRING", text.as_bytes())], Mode::Normal);
+    let h = d.wait_for(&text);
+    assert_eq!(h.len(), 1);
 }
 
 #[test]

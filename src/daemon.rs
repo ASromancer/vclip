@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::*;
@@ -41,6 +41,9 @@ struct Shared {
     win: Window,
     atoms: Atoms,
     entries: Mutex<Vec<Entry>>,
+    /// Largest clipboard payload stored, in bytes: what fits in one property on send, so every
+    /// stored entry can be pasted back (no INCR on send).
+    limit: usize,
     /// What we serve while we own CLIPBOARD/PRIMARY: (target, bytes).
     owned: Mutex<Vec<(Atom, Vec<u8>)>>,
 }
@@ -116,7 +119,9 @@ pub fn run() -> Result<()> {
         store::save(&entries);
     }
 
+    let limit = (16 << 20).min(conn.maximum_request_bytes() - 1024);
     let sh = Arc::new(Shared {
+        limit,
         conn,
         win,
         atoms,
@@ -217,14 +222,45 @@ fn fetch(
     if n.property == NONE {
         return Ok(None);
     }
+    // One 32-bit unit more than the limit: anything left over means too big.
     let reply = conn
-        .get_property(true, win, a.VCLIP_DATA, AtomEnum::ANY, 0, u32::MAX / 4)?
+        .get_property(
+            true,
+            win,
+            a.VCLIP_DATA,
+            AtomEnum::ANY,
+            0,
+            (sh.limit / 4 + 1) as u32,
+        )?
         .reply()?;
     conn.flush()?;
     if reply.type_ != a.INCR {
+        if reply.value.len() > sh.limit || reply.bytes_after > 0 {
+            // Not deleted by get_property while bytes remain.
+            conn.delete_property(win, a.VCLIP_DATA)?;
+            conn.flush()?;
+            eprintln!("skipped: over {} bytes", sh.limit);
+            return Ok(None);
+        }
         return Ok(Some(reply.value));
     }
     let mut buf = Vec::new();
+    // Past the limit, keep taking (and dropping) chunks for up to 5 s, so the owner is not left
+    // hanging and no late chunk lands in the next fetch. A transfer still running after that
+    // can leak one chunk into the next fetch (accepted in the spec). The INCR value is a
+    // lower bound.
+    let mut discard_until = None;
+    let over = |sh: &Shared| {
+        eprintln!("skipped: over {} bytes", sh.limit);
+        Some(Instant::now() + Duration::from_secs(5))
+    };
+    if reply
+        .value32()
+        .and_then(|mut v| v.next())
+        .is_some_and(|n| n as usize > sh.limit)
+    {
+        discard_until = over(sh);
+    }
     loop {
         let ev = wait_for(
             sh,
@@ -239,9 +275,19 @@ fn fetch(
             .reply()?;
         conn.flush()?;
         if chunk.value.is_empty() {
-            return Ok(Some(buf));
+            return Ok(discard_until.is_none().then_some(buf));
         }
-        buf.extend(chunk.value);
+        match discard_until {
+            Some(t) if Instant::now() > t => return Ok(None),
+            Some(_) => {}
+            None => {
+                buf.extend(chunk.value);
+                if buf.len() > sh.limit {
+                    buf = Vec::new();
+                    discard_until = over(sh);
+                }
+            }
+        }
     }
 }
 
@@ -303,7 +349,8 @@ fn capture(sh: &Shared, time: Timestamp, pending: &mut VecDeque<Event>) -> Resul
             match target {
                 Some(t) => fetch(sh, t, time, pending)?
                     .map(|d| String::from_utf8_lossy(&d).into_owned())
-                    .filter(|s| !s.trim().is_empty())
+                    // Each invalid byte becomes 3 bytes of U+FFFD: check the limit again.
+                    .filter(|s| !s.trim().is_empty() && s.len() <= sh.limit)
                     .map(|s| (store::classify_text(&s), s)),
                 None => None,
             }
@@ -333,7 +380,7 @@ fn serve(sh: &Shared, r: &SelectionRequestEvent) -> Result<()> {
         conn.change_property32(PropMode::REPLACE, r.requestor, prop, AtomEnum::ATOM, &t)
             .is_ok()
     } else if let Some((atom, data)) = owned.iter().find(|(atom, _)| *atom == r.target) {
-        // Limitation: no INCR on send; payloads above Xwayland's max request size (~16 MB) fail to paste.
+        // No INCR on send: capture stores nothing larger than `limit`, which fits one request.
         conn.change_property8(PropMode::REPLACE, r.requestor, prop, *atom, data)
             .is_ok()
     } else {

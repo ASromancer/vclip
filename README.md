@@ -147,7 +147,8 @@ at runtime; otherwise it uses the system Adwaita icons. No third-party artwork s
   work area that Mutter publishes.
 - The uinput keyboard sends physical key codes, so with a non-QWERTY layout Ctrl+V may press another letter.
   Shift+Insert is layout-independent.
-- Payloads above Xwayland's maximum request size (~16 MB) cannot be pasted back (no INCR on send).
+- Copies larger than 16 MiB (or Xwayland's maximum request size, if smaller) are not stored, so every
+  stored entry can be pasted back (vclip sends without INCR).
 - No link previews, syntax highlighting, tags or QR codes.
 
 ## Development
