@@ -41,6 +41,8 @@ const FG: Color32 = Color32::WHITE;
 const FG_DIM: Color32 = Color32::from_rgba_premultiplied(178, 178, 178, 178);
 const FG_FAINT: Color32 = Color32::from_rgba_premultiplied(128, 128, 128, 128);
 // st-mix(accent, white, 60%) at 80% for the selected card ring; GNOME accent 'purple' = #9141ac.
+// GNOME yellow 2, for problems shown in the picker.
+const WARN: Color32 = Color32::from_rgb(0xf8, 0xe4, 0x5c);
 const RING: Color32 = Color32::from_rgba_premultiplied(169, 143, 178, 204);
 
 // 11pt shell font = 14.67 px; body 0.9em, title 0.8em, time 0.75em.
@@ -181,6 +183,8 @@ struct Picker {
     had_focus: bool,
     settings: Settings,
     show_settings: bool,
+    /// The daemon's `status` reply when the picker opened; `None`: daemon not running.
+    daemon: Option<String>,
 }
 
 impl Picker {
@@ -194,6 +198,7 @@ impl Picker {
             had_focus: false,
             settings: Settings::load(),
             show_settings: false,
+            daemon: crate::query("status"),
         }
     }
 
@@ -427,10 +432,21 @@ impl eframe::App for Picker {
                             }
                         },
                     );
+                    if self.daemon.is_none() {
+                        ui.label(
+                            RichText::new("Daemon not running: run `vclip doctor`.")
+                                .size(TIME)
+                                .color(WARN),
+                        );
+                    }
                 });
 
             if self.show_settings {
-                settings_page(ui, &mut self.settings);
+                let denied = self
+                    .daemon
+                    .as_deref()
+                    .is_some_and(|s| s.contains("uinput=denied"));
+                settings_page(ui, &mut self.settings, denied);
             } else {
                 egui::ScrollArea::vertical()
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -473,7 +489,8 @@ impl eframe::App for Picker {
 }
 
 /// Behaviour switches; every change is saved at once (the daemon reads the paste key per paste).
-fn settings_page(ui: &mut egui::Ui, s: &mut Settings) {
+/// `uinput_denied`: the daemon cannot press keys, so auto-paste only copies.
+fn settings_page(ui: &mut egui::Ui, s: &mut Settings, uinput_denied: bool) {
     let before = s.clone();
     egui::Frame::new()
         .inner_margin(Margin::symmetric(14, 6))
@@ -482,6 +499,16 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings) {
             let text = |t: &str| RichText::new(t).size(BODY).color(FG);
             let note = |t: &str| RichText::new(t).size(TIME).color(FG_DIM);
             ui.checkbox(&mut s.auto_paste, text("Paste into the app after choosing"));
+            if uinput_denied {
+                ui.label(
+                    RichText::new(
+                        "The daemon cannot write /dev/uinput, so entries are only copied. \
+                         See \"Access to /dev/uinput\" in the README.",
+                    )
+                    .size(TIME)
+                    .color(WARN),
+                );
+            }
             ui.add_enabled_ui(s.auto_paste, |ui| {
                 ui.indent("key", |ui| {
                     ui.label(note("Paste key"));

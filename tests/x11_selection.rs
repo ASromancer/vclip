@@ -758,3 +758,49 @@ fn t13_startup_removes_only_orphan_images() {
         );
     }
 }
+
+#[test]
+fn t14_status_and_doctor() {
+    let Some((x, _g)) = display() else { return };
+    let doctor = |dir: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vclip"))
+            .arg("doctor")
+            .env_clear()
+            .env("DISPLAY", &x)
+            .envs(std::env::var_os("XAUTHORITY").map(|a| ("XAUTHORITY", a)))
+            .env("HOME", dir.join("home"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_RUNTIME_DIR", dir.join("run"))
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    // No daemon: a failing check and exit status 1.
+    let dir = temp_dir();
+    let (code, out) = doctor(&dir);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("fail daemon not running"), "{out}");
+    assert!(out.contains("ok   X display"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let d = Daemon::start(&x);
+    let status = d.send("status").unwrap();
+    assert!(
+        status == "uinput=ok caret=off\n" || status == "uinput=denied caret=off\n",
+        "{status:?}"
+    );
+    let (_, out) = doctor(&d.dir);
+    assert!(out.contains("ok   daemon running"), "{out}");
+    assert!(
+        out.contains("warn the daemon has no IBus connection"),
+        "{out}"
+    );
+    for line in out.lines() {
+        assert!(
+            ["ok   ", "warn ", "fail "]
+                .iter()
+                .any(|p| line.starts_with(p)),
+            "{line}"
+        );
+    }
+}

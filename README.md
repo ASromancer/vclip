@@ -142,6 +142,12 @@ at runtime; otherwise it uses the system Adwaita icons. No third-party artwork s
 
 ## Troubleshooting
 
+Run `vclip doctor`. It checks the daemon, write access to `/dev/uinput`, the X connection, IBus,
+`GTK_IM_MODULE`/`QT_IM_MODULE`, what Super+V runs, and the permissions of the data directory, and prints
+one `ok`, `warn` or `fail` line for each. It reads no clipboard content. The picker also shows a line at
+the top when the daemon is not running, and the settings page says so when the daemon cannot write
+`/dev/uinput`.
+
 ### The picker opens at the fallback spot instead of the text cursor
 
 GNOME on Wayland passes the text cursor to IBus itself. If `GTK_IM_MODULE=ibus` is set in your

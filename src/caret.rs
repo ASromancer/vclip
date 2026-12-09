@@ -9,6 +9,7 @@
 use futures_core::Stream;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zbus::message::Type;
 
@@ -21,6 +22,12 @@ pub struct Caret {
 }
 
 static CARET: Mutex<Option<Caret>> = Mutex::new(None);
+/// Connected to IBus with the match rules in place.
+static TRACKING: AtomicBool = AtomicBool::new(false);
+
+pub fn tracking() -> bool {
+    TRACKING.load(Ordering::Relaxed)
+}
 
 pub fn current() -> Option<Caret> {
     *CARET.lock().unwrap()
@@ -33,6 +40,7 @@ pub fn watch() {
     loop {
         let mut connected = false;
         let res = pollster::block_on(run(&mut connected));
+        TRACKING.store(false, Ordering::Relaxed);
         if connected {
             // A new outage starts now: log it, and retry soon again.
             failing = false;
@@ -86,6 +94,7 @@ async fn run(connected: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     }
     *connected = true;
+    TRACKING.store(true, Ordering::Relaxed);
     // GNOME Shell is the IBus panel; its input contexts report logical coordinates. At login
     // vclip can connect before the shell takes the name, so look again until it is known.
     let mut shell = String::new();

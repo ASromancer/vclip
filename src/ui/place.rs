@@ -4,14 +4,7 @@ use super::*;
 
 /// The text caret in logical px, from the daemon's IBus watcher (`None` outside a text field).
 pub(super) fn caret(scale: f32) -> Option<Rect> {
-    use std::io::{BufRead, BufReader};
-    let mut s = UnixStream::connect(crate::socket_path("vclip.sock")).ok()?;
-    s.set_read_timeout(Some(std::time::Duration::from_millis(200)))
-        .ok()?;
-    s.write_all(b"caret\n").ok()?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line).ok()?;
-    parse_caret(&line, scale)
+    parse_caret(&crate::query("caret")?, scale)
 }
 
 /// Parse the daemon's `caret` reply; X11 root px are divided by `scale`.

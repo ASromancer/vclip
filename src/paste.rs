@@ -117,6 +117,21 @@ fn send_key(f: &mut File, code: u16, down: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether auto-paste can press keys: the keyboard exists or /dev/uinput opens for writing.
+/// A paste in progress (lock taken) counts as yes, so the picker never waits for it.
+pub fn available() -> bool {
+    let arch = cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ));
+    arch && (KEYBOARD.try_lock().map_or(true, |k| k.is_some())
+        || std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/uinput")
+            .is_ok())
+}
+
 pub fn press(key: PasteKey) -> Result<(), Box<dyn std::error::Error>> {
     let mut guard = KEYBOARD.lock().unwrap();
     if guard.is_none() {

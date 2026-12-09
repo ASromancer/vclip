@@ -451,13 +451,31 @@ fn set_clipboard(sh: &Shared, e: &Entry) -> Result<()> {
 }
 
 /// Commands from the UI, one per connection: `paste ID`, `copy ID`, `pin ID`, `delete ID`, `clear`,
-/// and `caret`, answered with `x y w h logical|x11` or `none`.
+/// `caret`, answered with `x y w h logical|x11` or `none`, and `status`, answered with
+/// `uinput=ok|denied caret=on|off`.
 fn handle_client(sh: &Shared, mut stream: UnixStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     if line.trim() == "caret" {
         let reply = crate::caret::reply(crate::caret::current());
+        stream.write_all(reply.as_bytes())?;
+        return Ok(());
+    }
+    if line.trim() == "status" {
+        let reply = format!(
+            "uinput={} caret={}\n",
+            if crate::paste::available() {
+                "ok"
+            } else {
+                "denied"
+            },
+            if crate::caret::tracking() {
+                "on"
+            } else {
+                "off"
+            }
+        );
         stream.write_all(reply.as_bytes())?;
         return Ok(());
     }
